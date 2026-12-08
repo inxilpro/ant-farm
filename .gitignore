@@ -19,3 +19,6 @@ build/
 # Claude Code
 .claude/settings.local.json
 __pycache__/
+
+# Amp orbs
+.amp/portals/*

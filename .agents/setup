@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb (Debian, no Xcode) for work on Ant Farm.
+#
+# The app itself builds only on macOS, through a Mac satellite. On the orb,
+# agents need ansible-core to run real playbooks against the callback plugin
+# (Ant Farm/Callback/antfarm.py) and to regenerate the fake Ansible's output.
+set -euo pipefail
+
+step() {
+	local name=$1 start=$SECONDS
+	shift
+	echo "==> $name"
+	"$@"
+	echo "<== $name ($((SECONDS - start))s)"
+}
+
+install_ansible() {
+	# uv installs into ~/.local/bin, which is already on the orb's PATH.
+	if command -v ansible-playbook >/dev/null 2>&1; then
+		ansible-playbook --version | head -1
+		return
+	fi
+	uv tool install --quiet ansible-core
+	"$(uv tool dir --bin)/ansible-playbook" --version | head -1
+}
+
+step "ansible-core" install_ansible
