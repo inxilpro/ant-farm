@@ -22,6 +22,7 @@ final class Workspace {
     var selectedInventoryID: String? {
         didSet {
             guard selectedInventoryID != oldValue else { return }
+            whatRunsChanged()
             save()
             if !suppressLoads {
                 Task {
@@ -36,6 +37,7 @@ final class Workspace {
     var selectedPlaybookPath: String? {
         didSet {
             guard selectedPlaybookPath != oldValue else { return }
+            whatRunsChanged()
             save()
             if !suppressLoads {
                 Task { await loadTags() }
@@ -68,6 +70,8 @@ final class Workspace {
     var tagSelection = Selection() { didSet { selectionChanged(tagSelection != oldValue) } }
     var extraArguments = "" { didSet { selectionChanged(extraArguments != oldValue) } }
     var mode: RunMode = .check
+    /// Set when a live run starts, so the next change to what runs goes back to Check mode.
+    @ObservationIgnored var returnsToCheck = false
 
     private(set) var history: [[String]] = []
 
@@ -165,10 +169,20 @@ final class Workspace {
     // MARK: Plan
 
     private func selectionChanged(_ changed: Bool) {
+        if changed {
+            whatRunsChanged()
+        }
         save()
         if changed && !suppressLoads {
             schedulePlan()
         }
+    }
+
+    /// After a live run, a change to what the next run covers makes it a check run again.
+    private func whatRunsChanged() {
+        guard returnsToCheck, !restoring else { return }
+        returnsToCheck = false
+        mode = .check
     }
 
     /// Reloads the plan shortly after the selections stop changing.
@@ -280,6 +294,7 @@ final class Workspace {
         tagSelection = Selection()
         extraArguments = link.extraArguments
         mode = link.mode
+        returnsToCheck = false
         restoring = false
         suppressLoads = false
 

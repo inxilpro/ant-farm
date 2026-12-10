@@ -82,6 +82,29 @@ final class RunUITests: AntFarmUITestCase {
     }
 
     @MainActor
+    func testChangingWhatRunsAfterALiveRunGoesBackToCheckMode() {
+        launchWorkspace()
+        window.toolbars.radioButtons["Live"].click()
+        runButton.click()
+        window.sheets.buttons["Run Live"].click()
+        XCTAssertTrue(window.checkBoxes["Only changes and failures"].waitForExistence(timeout: 10))
+        XCTAssertTrue(runButton.waitForExistence(timeout: 10))
+
+        // Filtering only changes what the list shows.
+        app.typeKey("f", modifierFlags: [.command, .option, .shift])
+        app.typeText("nginx")
+        XCTAssertEqual(window.toolbars.radioButtons["Live"].value as? Int, 1)
+
+        tagRow("nginx").click()
+        waitForValue("Included", of: tagRow("nginx"))
+        XCTAssertEqual(window.toolbars.radioButtons["Check"].value as? Int, 1)
+
+        // Run > Clear Run, so the run pane shows the next command instead of the last one.
+        app.typeKey("k", modifierFlags: .command)
+        waitForCommand(containing: "--check --diff --tags nginx")
+    }
+
+    @MainActor
     func testRunningAgainFromHistory() {
         launchWorkspace()
         tagRow("nginx").click()

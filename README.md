@@ -26,6 +26,8 @@ terminal: pick hosts, pick tags, choose check or live mode, and run.
    Put extra `ansible-playbook` arguments (`-e env=staging`,
    `--ask-become-pass`) in the field below the tags.
 4. **Toolbar:** choose the playbook and Check or Live mode, then Run (⌘R).
+   After a live run, changing the inventory, playbook, hosts, tags, or extra
+   arguments switches back to Check.
    View > Customize Toolbar adds Copy Command, Show in Finder, and Open in
    Terminal.
 5. **Run pane:** before a run, shows what it will do: each play, the hosts

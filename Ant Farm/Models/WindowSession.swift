@@ -158,6 +158,9 @@ final class WindowSession {
         }
         guard let workspace, let tools = app?.tools else { return }
 
+        if command.mode == .live {
+            workspace.returnsToCheck = true
+        }
         let argv = command.argv
         if AppDefaults.store.bool(forKey: SettingsKey.saveHistory) {
             workspace.recordRun(argv)
