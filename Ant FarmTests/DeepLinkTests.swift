@@ -16,7 +16,7 @@ struct DeepLinkTests {
         let parsed = try link(
             "antfarm://open?repo=internachi/orchestration&folder=./ansible/&inventory=production.ini"
                 + "&playbook=ec2-provision.yml&limit=proxy,!proxy-2&tags=nginx-sub-config&skip-tags=slow"
-                + "&mode=live&args=-e%20%27env%3Dprod%20east%27"
+                + "&mode=live&forks=1&args=-e%20%27env%3Dprod%20east%27"
         )
         #expect(parsed == DeepLink(
             location: .repository("internachi/orchestration", folder: "ansible"),
@@ -26,6 +26,7 @@ struct DeepLinkTests {
             tags: ["nginx-sub-config"],
             skipTags: ["slow"],
             mode: .live,
+            forks: 1,
             extraArguments: "-e 'env=prod east'"
         ))
     }
@@ -49,6 +50,7 @@ struct DeepLinkTests {
         #expect(throws: DeepLinkError.noLocation) { try link("antfarm://open?playbook=site.yml") }
         #expect(throws: DeepLinkError.unknownAction("run")) { try link("antfarm://run?repo=a/b") }
         #expect(throws: DeepLinkError.unknownMode("yolo")) { try link("antfarm://open?repo=a/b&mode=yolo") }
+        #expect(throws: DeepLinkError.invalidForks("0")) { try link("antfarm://open?repo=a/b&forks=0") }
         #expect(throws: DeepLinkError.notALink) { try link("https://example.com/open?repo=a/b") }
     }
 
@@ -61,6 +63,7 @@ struct DeepLinkTests {
             tags: ["deploy"],
             skipTags: ["slow"],
             mode: .live,
+            forks: 2,
             extraArguments: "-e 'a=1 b+c' --forks=5"
         )
         #expect(try DeepLink(url: original.url) == original)

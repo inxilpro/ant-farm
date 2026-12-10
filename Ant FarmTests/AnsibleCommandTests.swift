@@ -42,6 +42,7 @@ struct AnsibleCommandTests {
             tags: ["a", "b"],
             skipTags: ["c"],
             mode: .check,
+            forks: 1,
             extra: ["--ask-become-pass"]
         )
         let parsed = try #require(AnsibleCommand(argv: original.argv))
@@ -50,13 +51,14 @@ struct AnsibleCommandTests {
 
     @Test func parsesEqualsFormAndShortFlags() throws {
         let parsed = try #require(AnsibleCommand(argv: [
-            "ansible-playbook", "--tags=a,b", "-l", "web", "-C", "-v", "site.yml",
+            "ansible-playbook", "--tags=a,b", "-l", "web", "-C", "-v", "--forks=3", "-f", "x", "site.yml",
         ]))
         #expect(parsed.tags == ["a", "b"])
+        #expect(parsed.forks == 3)
         #expect(parsed.limit == ["web"])
         #expect(parsed.mode == .check)
         #expect(parsed.diff == false)
-        #expect(parsed.extra == ["-v"])
+        #expect(parsed.extra == ["-v", "-f", "x"])
         #expect(parsed.playbook == "site.yml")
     }
 

@@ -11,8 +11,8 @@ import Foundation
 ///     antfarm://open?repo=internachi/orchestration&inventory=production.ini
 ///         &playbook=ec2-provision.yml&limit=proxy&tags=nginx-sub-config
 ///
-/// A link describes a whole command, so hosts, tags, skipped tags, and extra arguments it
-/// leaves out are cleared, and the mode is Check unless it says `mode=live`. The inventory
+/// A link describes a whole command, so hosts, tags, skipped tags, forks, and extra arguments
+/// it leaves out are cleared, and the mode is Check unless it says `mode=live`. The inventory
 /// and playbook stay as they were when it leaves them out.
 nonisolated struct DeepLink: Equatable, Sendable {
     static let scheme = "antfarm"
@@ -34,11 +34,13 @@ nonisolated struct DeepLink: Equatable, Sendable {
     var tags: [String] = []
     var skipTags: [String] = []
     var mode: RunMode = .check
+    /// `--forks`, or nil for Ansible's own setting.
+    var forks: Int?
     /// More `ansible-playbook` arguments, written as on a command line.
     var extraArguments = ""
 
     init(location: Location, inventory: [String]? = nil, playbook: String? = nil, limit: [String] = [],
-         tags: [String] = [], skipTags: [String] = [], mode: RunMode = .check, extraArguments: String = "") {
+         tags: [String] = [], skipTags: [String] = [], mode: RunMode = .check, forks: Int? = nil, extraArguments: String = "") {
         self.location = location
         self.inventory = inventory
         self.playbook = playbook
@@ -46,6 +48,7 @@ nonisolated struct DeepLink: Equatable, Sendable {
         self.tags = tags
         self.skipTags = skipTags
         self.mode = mode
+        self.forks = forks
         self.extraArguments = extraArguments
     }
 
@@ -104,6 +107,11 @@ nonisolated struct DeepLink: Equatable, Sendable {
         case "live": mode = .live
         case let other?: throw .unknownMode(other)
         }
+
+        if let value = one("forks") {
+            guard let count = Int(value), count > 0 else { throw .invalidForks(value) }
+            forks = count
+        }
     }
 
     var url: URL {
@@ -137,6 +145,9 @@ nonisolated struct DeepLink: Equatable, Sendable {
         }
         if mode == .live {
             items.append(URLQueryItem(name: "mode", value: "live"))
+        }
+        if let forks {
+            items.append(URLQueryItem(name: "forks", value: String(forks)))
         }
         if !extraArguments.isEmpty {
             items.append(URLQueryItem(name: "args", value: extraArguments))
@@ -193,6 +204,7 @@ nonisolated enum DeepLinkError: LocalizedError, Equatable {
     case unknownAction(String)
     case noLocation
     case unknownMode(String)
+    case invalidForks(String)
 
     var errorDescription: String? {
         switch self {
@@ -200,6 +212,7 @@ nonisolated enum DeepLinkError: LocalizedError, Equatable {
         case .unknownAction(let action): "Ant Farm doesn’t know how to “\(action)”. Links start with antfarm://open."
         case .noLocation: "The link doesn’t say which folder to open. It needs a repo or a path."
         case .unknownMode(let mode): "“\(mode)” isn’t a mode. Use check or live."
+        case .invalidForks(let forks): "“\(forks)” isn’t a number of forks. Use a whole number of 1 or more."
         }
     }
 }

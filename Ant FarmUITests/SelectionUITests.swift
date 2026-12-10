@@ -158,6 +158,19 @@ final class SelectionUITests: AntFarmUITestCase {
     }
 
     @MainActor
+    func testChoosingForks() {
+        launchWorkspace()
+
+        window.popUpButtons["Forks"].click()
+        app.menuItems["1"].click()
+        waitForCommand(containing: "--forks 1 deploy.yml")
+
+        window.popUpButtons["Forks"].click()
+        app.menuItems["Default"].click()
+        waitForCommand(containing: "--forks", false)
+    }
+
+    @MainActor
     func testSwitchingToLiveMode() {
         launchWorkspace()
         waitForCommand(containing: "--check")

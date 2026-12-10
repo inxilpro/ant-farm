@@ -37,6 +37,16 @@ struct TagsPane: View {
                 SelectionSummary(emptyText: "Runs all tags", selection: workspace.tagSelection) {
                     workspace.changeSelections("Clear Tags", undoManager: undoManager) { $0.tagSelection.removeAll() }
                 }
+                Picker("Forks", selection: $workspace.forks) {
+                    Text("Default").tag(Int?.none)
+                    Divider()
+                    ForEach(forkChoices, id: \.self) { Text("\($0)").tag(Int?.some($0)) }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+                // Otherwise the label is a separate text, and the menu has no name.
+                .accessibilityLabel("Forks")
+                .help("How many hosts Ansible works on at once (--forks). Choose 1 to go one host at a time, such as when a play restarts a service.")
                 TextField("Extra arguments", text: $workspace.extraArguments, prompt: Text("Extra arguments, e.g. -e env=staging"))
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.callout, design: .monospaced))
@@ -50,6 +60,10 @@ struct TagsPane: View {
         .background(PaneSizer(idealWidth: TagColumn.idealWidth(for: workspace.tags)))
     }
 
+    /// Common fork counts, plus the current one when history or a link set another.
+    private var forkChoices: [Int] {
+        Set([1, 2, 3, 5, 10, 20, 50] + (workspace.forks.map { [$0] } ?? [])).sorted()
+    }
 
     @ViewBuilder
     private func overlay(filteredEmpty: Bool) -> some View {

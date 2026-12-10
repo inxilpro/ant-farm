@@ -69,6 +69,8 @@ final class Workspace {
     var limit = Selection() { didSet { selectionChanged(limit != oldValue) } }
     var tagSelection = Selection() { didSet { selectionChanged(tagSelection != oldValue) } }
     var extraArguments = "" { didSet { selectionChanged(extraArguments != oldValue) } }
+    /// `--forks`; changing it doesn't change what runs, so it neither reloads the plan nor leaves Live mode.
+    var forks: Int? { didSet { if forks != oldValue { save() } } }
     var mode: RunMode = .check
     /// Set when a live run starts, so the next change to what runs goes back to Check mode.
     @ObservationIgnored var returnsToCheck = false
@@ -237,6 +239,7 @@ final class Workspace {
             skipTags: tagSelection.excluded,
             mode: mode ?? self.mode,
             diff: diff,
+            forks: forks,
             extra: extraArgumentList
         )
     }
@@ -265,6 +268,7 @@ final class Workspace {
         limit = Selection(limitPatterns: command.limit)
         tagSelection = Selection(included: command.tags, excluded: command.skipTags)
         extraArguments = ShellQuoting.format(command.extra)
+        forks = command.forks
         mode = command.mode
     }
 
@@ -293,6 +297,7 @@ final class Workspace {
         limit = Selection()
         tagSelection = Selection()
         extraArguments = link.extraArguments
+        forks = link.forks
         mode = link.mode
         returnsToCheck = false
         restoring = false
@@ -342,6 +347,7 @@ final class Workspace {
             tags: tagSelection.included,
             skipTags: tagSelection.excluded,
             mode: mode,
+            forks: forks,
             extraArguments: extraArguments
         )
     }
@@ -393,6 +399,7 @@ final class Workspace {
         limit = saved.limit
         tagSelection = saved.tags
         extraArguments = saved.extraArguments
+        forks = saved.forks
     }
 
     private func save() {
@@ -402,7 +409,8 @@ final class Workspace {
             playbook: selectedPlaybookPath,
             limit: limit,
             tags: tagSelection,
-            extraArguments: extraArguments
+            extraArguments: extraArguments,
+            forks: forks
         )
         if let data = try? JSONEncoder().encode(saved) {
             AppDefaults.store.set(data, forKey: defaultsKey)

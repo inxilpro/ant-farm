@@ -182,6 +182,7 @@ struct HistoryMenu: View {
         var parts = [command.playbook]
         if !command.limit.isEmpty { parts.append("on " + command.limit.joined(separator: ",")) }
         if !command.tags.isEmpty { parts.append("tags " + command.tags.joined(separator: ",")) }
+        if let forks = command.forks { parts.append("forks \(forks)") }
         parts.append(command.mode == .check ? "(check)" : "(live)")
         return parts.joined(separator: " ")
     }

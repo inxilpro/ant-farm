@@ -23,8 +23,10 @@ terminal: pick hosts, pick tags, choose check or live mode, and run.
 3. **Tags pane:** pick tags to run or skip, the same way. With nothing picked,
    every task runs. The pane opens wide enough for most of the playbook's
    tags.
-   Put extra `ansible-playbook` arguments (`-e env=staging`,
-   `--ask-become-pass`) in the field below the tags.
+   Below the tags, Forks sets how many hosts Ansible works on at once
+   (`--forks`); choose 1 to go one host at a time, such as when a play
+   restarts a service. Put extra `ansible-playbook` arguments
+   (`-e env=staging`, `--ask-become-pass`) in the field below that.
 4. **Toolbar:** choose the playbook and Check or Live mode, then Run (⌘R).
    After a live run, changing the inventory, playbook, hosts, tags, or extra
    arguments switches back to Check.
@@ -103,11 +105,12 @@ ansible-playbook -i production.ini ec2-provision.yml --limit proxy --tags nginx-
 | `limit` | Hosts and groups to run on. `!name` excludes one. |
 | `tags` / `skip-tags` | Tags to run, and tags to skip. |
 | `mode` | `check` (the default) or `live`. |
+| `forks` | How many hosts Ansible works on at once, as `--forks` takes it. Ansible's own setting if left out. |
 | `args` | More `ansible-playbook` arguments, as on a command line, such as `-e env=prod`. |
 
 `limit`, `tags`, and `skip-tags` take a comma-separated list, and can be
 repeated (`tags=a&tags=b`, or `tags[]=a&tags[]=b`). A link describes a whole
-command: hosts, tags, and arguments it leaves out are cleared, and the
+command: hosts, tags, forks, and arguments it leaves out are cleared, and the
 inventory and playbook stay as they were. Whether the run shows a diff follows
 the setting, as it does for every run. If part of a link doesn't match the
 folder, such as a host that isn't in the inventory, Ant Farm leaves that part

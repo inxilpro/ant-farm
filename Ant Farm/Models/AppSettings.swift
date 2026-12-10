@@ -71,4 +71,5 @@ nonisolated struct SavedSelections: Codable, Sendable {
     var limit = Selection()
     var tags = Selection()
     var extraArguments = ""
+    var forks: Int?
 }

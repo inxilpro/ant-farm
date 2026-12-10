@@ -32,6 +32,8 @@ nonisolated struct AnsibleCommand: Equatable, Sendable {
     var skipTags: [String] = []
     var mode: RunMode = .check
     var diff: Bool = true
+    /// How many hosts Ansible works on at once. Nil leaves it to Ansible's configuration.
+    var forks: Int?
     var extra: [String] = []
 
     /// Flags that make ansible-playbook prompt in the terminal before the playbook starts.
@@ -59,6 +61,9 @@ nonisolated struct AnsibleCommand: Equatable, Sendable {
         }
         if !limit.isEmpty {
             argv += ["--limit", limit.joined(separator: ",")]
+        }
+        if let forks {
+            argv += ["--forks", String(forks)]
         }
         argv += extra
         argv.append(playbook)
@@ -97,7 +102,7 @@ nonisolated struct AnsibleCommand: Equatable, Sendable {
                 mode = .check
             case "--diff", "-D":
                 diff = true
-            case "-i", "--inventory", "--inventory-file", "-t", "--tags", "--skip-tags", "-l", "--limit":
+            case "-i", "--inventory", "--inventory-file", "-t", "--tags", "--skip-tags", "-l", "--limit", "-f", "--forks":
                 if let next, apply(flag: arg, value: next, split: split) {
                     index += 1
                 } else {
@@ -111,7 +116,7 @@ nonisolated struct AnsibleCommand: Equatable, Sendable {
     }
 
     init(inventory: [String] = [], playbook: String, limit: [String] = [], tags: [String] = [],
-         skipTags: [String] = [], mode: RunMode = .check, diff: Bool = true, extra: [String] = []) {
+         skipTags: [String] = [], mode: RunMode = .check, diff: Bool = true, forks: Int? = nil, extra: [String] = []) {
         self.inventory = inventory
         self.playbook = playbook
         self.limit = limit
@@ -119,6 +124,7 @@ nonisolated struct AnsibleCommand: Equatable, Sendable {
         self.skipTags = skipTags
         self.mode = mode
         self.diff = diff
+        self.forks = forks
         self.extra = extra
     }
 
@@ -128,6 +134,9 @@ nonisolated struct AnsibleCommand: Equatable, Sendable {
         case "-t", "--tags": tags += split(value)
         case "--skip-tags": skipTags += split(value)
         case "-l", "--limit": limit += split(value)
+        case "-f", "--forks":
+            guard let count = Int(value), count > 0 else { return false }
+            forks = count
         default: return false
         }
         return true
