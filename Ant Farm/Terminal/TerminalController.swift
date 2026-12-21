@@ -111,6 +111,8 @@ final class TerminalController {
         status = .idle
         command = nil
         mode = nil
+        startedAt = nil
+        finishedAt = nil
     }
 
     /// Moves keyboard focus to the terminal, e.g. so someone can answer a prompt.
