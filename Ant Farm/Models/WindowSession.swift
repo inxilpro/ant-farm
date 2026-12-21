@@ -20,6 +20,8 @@ final class WindowSession {
     var pendingLiveRun: AnsibleCommand?
     /// Set by Edit > Filter Hosts / Filter Tags; the pane with that filter takes focus and clears it.
     var focusRequest: FilterTarget?
+    /// Shows the Find Best Tags sheet.
+    var isFindingBestTags = false
 
     @ObservationIgnored weak var app: AppState?
     /// The window showing this session, for bringing it to the front and attaching sheets.

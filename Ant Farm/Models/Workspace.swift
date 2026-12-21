@@ -352,6 +352,23 @@ final class Workspace {
         )
     }
 
+    // MARK: Find Best Tags
+
+    /// Selects the playbook and tags Find Best Tags chose, replacing the tag selection.
+    /// Returns whether it switched to another playbook.
+    @discardableResult
+    func apply(_ best: BestTags, undoManager: UndoManager?) -> Bool {
+        guard let playbook = best.playbook, !best.cover.include.isEmpty else { return false }
+        let switched = playbook != selectedPlaybookPath
+        if switched {
+            selectedPlaybookPath = playbook
+        }
+        changeSelections("Find Best Tags", undoManager: undoManager) {
+            $0.tagSelection = Selection(included: best.cover.include, excluded: best.cover.skip)
+        }
+        return switched
+    }
+
     // MARK: Undo
 
     /// Changes the host and tag selections so Edit > Undo can put them back.

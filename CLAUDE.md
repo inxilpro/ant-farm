@@ -18,16 +18,27 @@ and follows that CLI's discovery rules and history file format.
   (argv building and parsing), `Selection` (include/exclude), `RunPlan`
   (parses `--list-hosts --list-tasks`), `RunReport` (builds a run's plays,
   tasks, and host results from events), `DeepLink` (parses and builds
-  `antfarm://open` links and finds the folder they mean).
+  `antfarm://open` links and finds the folder they mean), `TaskMap` (what
+  `taskmap.py` reports), `ChangeImpact` (traces changed files to the tasks
+  that must run), `TagCover` (picks tags with an exact red-blue set cover
+  search).
 - `Ant Farm/Services`: `Discovery` (inventories, playbooks, tags),
   `AnsibleTools` and `LoginShell` (find Ansible through the login shell's
   PATH), `ProcessRunner`, `RunHistory`, `UpdaterController` (Sparkle),
   `RunMonitor` (sets up the callback plugin and reads its events),
   `RunNotifier` (the run-finished notification), `GitRepository` (a folder's
-  repository root and remotes, read from `.git/config` without running git).
+  repository root and remotes, read from `.git/config` without running git),
+  `GitChanges` (recent commits and the lines changed since one), `BestTags`
+  (Find Best Tags: runs the task mapper, then `ChangeImpact` and `TagCover`).
 - `Ant Farm/Callback/antfarm.py`: the callback plugin added to every run. It
   writes JSON lines to `$ANTFARM_EVENTS`. Standard library only, and it must
   work on old and new ansible-core (2.19 renamed `_result`/`_host`/`_task`).
+- `Ant Farm/Helpers/taskmap.py`: run with Ansible's own Python for Find Best
+  Tags. Loads the playbooks through Ansible's API and reports each task's
+  lines, tags, variables, and templates (loops worked out per host), plus
+  which variable names changed in changed files. Lookups that aren't
+  read-only are blocked while templating. Must work on ansible-core 2.15 and
+  later; check changes on 2.16 and the latest.
 - `Ant Farm/Terminal/TerminalController.swift`: the only code that touches
   SwiftTerm. Keep it that way so the engine can be swapped for libghostty.
 - `Ant Farm/Views`: `RootView` (one window: welcome screen or workspace),

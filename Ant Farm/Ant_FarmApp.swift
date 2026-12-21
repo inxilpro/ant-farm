@@ -186,6 +186,9 @@ private struct AppCommands: Commands {
             Button("Reload") { Task { await session?.reload() } }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(workspace == nil)
+            Button("Find Best Tags…") { session?.isFindingBestTags = true }
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+                .disabled(workspace?.playbooks.isEmpty ?? true || workspace?.tools == nil)
         }
 
         CommandGroup(replacing: .help) {

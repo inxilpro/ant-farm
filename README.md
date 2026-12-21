@@ -71,6 +71,21 @@ reads; Ansible's normal output still goes to the terminal. Callback folders
 from your `ansible.cfg` stay on the path, and `callbacks_enabled` is left
 alone. If the plugin doesn't load, Ant Farm shows the terminal instead.
 
+## Find Best Tags
+
+When your servers are up to date except for your latest changes, the magic
+wand next to Reload (⇧⌘B) picks the tags that put just those changes on them.
+Choose the earliest change they don't have yet (uncommitted changes or one of
+the last 10 commits); everything after it is included. Ant Farm traces each
+changed file to the tasks it affects: changed lines in tasks, blocks, imports,
+and role dependencies; templates and files, with `with_items` and other loops
+worked out; and variables in group_vars, host_vars, role defaults, and the
+inventory, including variables defined from them. Tasks that register a
+result a needed task reads come along too. Then it selects the tags that run
+all of those tasks and as few others as possible, which replaces the tag
+selection (Edit > Undo puts it back). The sheet lists the tasks, why each one
+runs, and anything it couldn't trace, such as a new host or a changed handler.
+
 ## History
 
 Runs are saved to `.ansible-interactive-history` in the workspace, the same
@@ -131,6 +146,7 @@ isn't supported; put them in `args` as `--limit` instead.
 | Check mode / live mode | ⌘1 / ⌘2 |
 | Clear run | ⌘K |
 | Reload | ⇧⌘R |
+| Find best tags | ⇧⌘B |
 | Show terminal | ⌃⌘T |
 | Terminal font bigger / smaller / default | ⌘+ / ⌘- / ⌘0 |
 | Filter hosts / filter tags | ⌥⌘F / ⇧⌥⌘F |

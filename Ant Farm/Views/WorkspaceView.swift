@@ -13,6 +13,8 @@ import SwiftUI
 struct WorkspaceView: View {
     @Environment(AppState.self) private var app
     @Environment(WindowSession.self) private var session
+    /// The window's, which Find Best Tags registers its change with.
+    @Environment(\.undoManager) private var undoManager
     @Bindable var workspace: Workspace
     /// Which columns show, kept across launches.
     @SceneStorage("columnVisibility") private var storedVisibility = "all"
@@ -45,6 +47,12 @@ struct WorkspaceView: View {
             let folders = urls.filter(\.isFolder)
             folders.forEach { app.open($0) }
             return !folders.isEmpty
+        }
+        .sheet(isPresented: Binding(
+            get: { session.isFindingBestTags },
+            set: { session.isFindingBestTags = $0 }
+        )) {
+            BestTagsSheet(workspace: workspace, undoManager: undoManager)
         }
         .confirmationDialog(
             "Run in live mode?",
@@ -88,6 +96,14 @@ struct WorkspaceView: View {
             }
             .disabled(workspace.isDiscovering)
             .help("Reload inventories, playbooks, and tags (⇧⌘R)")
+        }
+
+        ToolbarItem(id: "bestTags", placement: .navigation) {
+            Button("Find Best Tags", systemImage: "wand.and.sparkles") {
+                session.isFindingBestTags = true
+            }
+            .disabled(workspace.playbooks.isEmpty || workspace.tools == nil)
+            .help("Choose tags that put recent changes on your servers (⇧⌘B)")
         }
 
         // Pushes the rest to the trailing edge, with Run last.
