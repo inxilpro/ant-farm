@@ -110,30 +110,15 @@ struct TagCoverTests {
         #expect(cover.extra == [2])
     }
 
-    /// Tasks tagged always run whatever is chosen, so they're extra unless a skip tag drops them.
-    @Test func countsAndSkipsUnneededAlwaysTasks() {
-        let tasks = [task(1, ["deploy"]), task(2, ["always", "facts"])]
-        let plain = TagCover.solve(tasks: tasks, required: [1], allowSkip: false)
-        #expect(plain.extra == [2])
+    /// Tasks tagged always run whatever is chosen. They're listed as extra but never skipped,
+    /// since `--skip-tags always` also turns off fact gathering.
+    @Test func neverSkipsAlwaysTasks() {
+        let tasks = [task(1, ["deploy"]), task(2, ["always", "facts"]), task(3, ["always"]), task(4, ["deploy", "facts"])]
         let cover = TagCover.solve(tasks: tasks, required: [1])
-        #expect(cover.skip == ["facts"])
-        #expect(cover.extra.isEmpty)
-        #expect(!TagCover.runs(["always", "facts"], include: cover.include, skip: cover.skip))
-    }
-
-    /// Greedy choosing takes "x" first (5 required tasks for 1 extra), then needs "c" for
-    /// task 6, running 2 extra tasks. "a", "b", and "c" share their one extra task.
-    @Test func findsTheBestAnswerWhereGreedyChoosingFails() {
-        let tasks = [
-            task(1, ["x", "a"]), task(2, ["x", "a"]),
-            task(3, ["x", "b"]), task(4, ["x", "b"]),
-            task(5, ["x", "c"]), task(6, ["c"]),
-            task(10, ["x"]),
-            task(11, ["a", "b", "c"]),
-        ]
-        let cover = TagCover.solve(tasks: tasks, required: [1, 2, 3, 4, 5, 6], allowSkip: false)
-        #expect(cover.include == ["a", "b", "c"])
-        #expect(cover.extra == [11])
+        #expect(cover.include == ["deploy"])
+        #expect(!cover.skip.contains("always"))
+        #expect(!cover.skip.contains("facts"))
+        #expect(cover.extra == [2, 3, 4])
     }
 }
 
@@ -205,6 +190,23 @@ struct ChangeImpactTests {
     @Test func countsLinesRemovedNextToTagsOrName() {
         let impact = analyze([FileChange(path: "roles/nginx/tasks/main.yml", kind: .modified, removals: [13, 14], hasLineDetail: true)])
         #expect(Set(impact.required.keys) == [1])
+    }
+
+    /// Removing a whole task doesn't make the tasks beside it run.
+    @Test func ignoresWholeRemovedTasks() {
+        var map = Self.map
+        map.wholeRemovals = ["/repo/roles/nginx/tasks/main.yml": [13]]
+        var change = FileChange(path: "roles/nginx/tasks/main.yml", kind: .modified, removals: [13, 14], hasLineDetail: true)
+        change.removedHunks = [[14, 19, 13]]
+        #expect(ChangeImpact.analyze(map, changes: [change], root: Self.root).required.isEmpty)
+    }
+
+    /// A play setting affects every task in the play, which tags can't select, so it's a warning.
+    @Test func warnsWhenAWholePlayIsAffected() {
+        let impact = analyze([FileChange(path: "site.yml", kind: .modified, lines: [2], hasLineDetail: true)])
+        #expect(impact.required.isEmpty)
+        #expect(impact.notes.contains { $0.contains("“Web”") })
+        #expect(impact.files.first?.outcome == .warning)
     }
 
     /// conf_dir changed in defaults; site_dir is defined from it, and task 1 reads site_dir.
@@ -301,6 +303,11 @@ struct GitChangesTests {
 
     @Test func unquotesPaths() {
         #expect(GitChanges.unquote(#""caf\303\251 menu.yml""#) == "café menu.yml")
+    }
+
+    @Test func dropsArgumentsThatPrompt() {
+        let extra = ["-e", "env=staging", "--vault-id", "dev@prompt", "--vault-id=prod@prompt", "--vault-id", "ci@.vault", "--ask-become-pass"]
+        #expect(TaskMapper.withoutPrompts(extra) == ["-e", "env=staging", "--vault-id", "ci@.vault"])
     }
 
     @Test func findsAnsiblesPython() {

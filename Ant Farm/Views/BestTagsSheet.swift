@@ -57,8 +57,6 @@ struct BestTagsSheet: View {
         .padding(20)
         .frame(width: 560, height: 520)
         .task { await load() }
-        // Closing the sheet stops the search, so its answer can't change the tags later.
-        .onDisappear { work?.cancel() }
     }
 
     // MARK: Choosing
@@ -137,10 +135,10 @@ struct BestTagsSheet: View {
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
             case .finding, .loading:
-                Button("Cancel") { dismiss() }
+                Button("Cancel") { cancel() }
                     .keyboardShortcut(.cancelAction)
             case .choosing, .failed:
-                Button("Cancel") { dismiss() }
+                Button("Cancel") { cancel() }
                     .keyboardShortcut(.cancelAction)
                 Button("Find Best Tags") { find() }
                     .keyboardShortcut(.defaultAction)
@@ -171,6 +169,14 @@ struct BestTagsSheet: View {
         } catch {
             phase = .failed(error.localizedDescription)
         }
+    }
+
+    /// Stops the search, so its answer can't change the tags later. Called from Cancel, not
+    /// onDisappear, which SwiftUI also sends when the window becomes a background tab.
+    private func cancel() {
+        work?.cancel()
+        work = nil
+        dismiss()
     }
 
     private func find() {
@@ -264,10 +270,12 @@ struct BestTagsResultView: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 4) {
-                Text(best.tasks.isEmpty ? "Nothing to Run" : "No Tags Can Run These Tasks").font(.headline)
-                Text(best.tasks.isEmpty
-                     ? "None of the \(best.changedFileCount == 1 ? "changed file" : "\(best.changedFileCount) changed files") change what a task does, so the selection is unchanged."
-                     : "The selection is unchanged.")
+                let needsChecking = best.impact.files.contains { $0.outcome == .warning }
+                Text(!best.tasks.isEmpty ? "No Tags Can Run These Tasks" : needsChecking ? "Tags Can't Cover These Changes" : "Nothing to Run")
+                    .font(.headline)
+                Text(!best.tasks.isEmpty || needsChecking
+                     ? "The selection is unchanged. Check the notes below."
+                     : "None of the \(best.changedFileCount == 1 ? "changed file" : "\(best.changedFileCount) changed files") change what a task does, so the selection is unchanged.")
                     .foregroundStyle(.secondary)
             }
         }

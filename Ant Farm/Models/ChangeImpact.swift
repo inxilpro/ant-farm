@@ -50,9 +50,20 @@ nonisolated struct ChangeImpact: Sendable {
             }
         }
 
+        // Plays a change affects as a whole, with why. Tags can't select a whole play.
+        var wholePlays: [String: String] = [:]
+
         for change in changes {
             let path = root + "/" + change.path
             let name = change.path
+            if map.sameData?.contains(path) == true {
+                impact.files.append(FileReport(path: name, outcome: .nothing, detail: "Only comments or layout changed"))
+                continue
+            }
+            // Lines removed with a whole task or role entry don't change the ones beside them.
+            let whole = Set(map.wholeRemovals?[path] ?? [])
+            let removals = change.removedHunks.isEmpty ? change.removals
+                : Set(change.removedHunks.filter { $0.count == 3 && !whole.contains($0[2]) }.flatMap { [max($0[2], 1), $0[2] + 1] })
             var hits: [Int: String] = [:]
             var detail: [String] = []
             var outcome = FileReport.Outcome.nothing
@@ -63,7 +74,7 @@ nonisolated struct ChangeImpact: Sendable {
                 guard span.file == path else { return nil }
                 if wholeFile { return span.ranges.first?.first }
                 return change.lines.sorted().first { loud($0) && span.covers($0) }
-                    ?? change.removals.sorted().first { loud($0) && span.contains($0) }
+                    ?? removals.sorted().first { loud($0) && span.contains($0) }
             }
 
             // Lines in a task, or in a block, import, or role entry around it.
@@ -88,7 +99,7 @@ nonisolated struct ChangeImpact: Sendable {
             for playbook in map.playbooks {
                 for play in playbook.plays {
                     guard let header = play.header, header.file == path else { continue }
-                    let lines = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 ? Array($0[0]...$0[1]) : [] }) : change.lines.union(change.removals)
+                    let lines = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 ? Array($0[0]...$0[1]) : [] }) : change.lines.union(removals)
                     var varHit = false
                     for (variable, range) in play.variables where range.count == 2 && lines.contains(where: { range[0] <= $0 && $0 <= range[1] }) {
                         changedNames[variable] = changedNames[variable] ?? name
@@ -97,9 +108,9 @@ nonisolated struct ChangeImpact: Sendable {
                     if let line = lines.sorted().first(where: { line in
                         header.covers(line) && !play.variables.values.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] }
                     }) {
-                        for task in tasks where task.playbook == playbook.path && task.play == play.index {
-                            hits[task.id] = hits[task.id] ?? "The play “\(play.name)” changed at line \(line)"
-                        }
+                        wholePlays[play.name] = wholePlays[play.name] ?? "its settings changed at line \(line) of \(name)"
+                        outcome = .warning
+                        detail.append("Changes the “\(play.name)” play's settings")
                     } else if varHit {
                         detail.append("Changes the play's variables")
                     }
@@ -221,6 +232,19 @@ nonisolated struct ChangeImpact: Sendable {
             }
         }
 
+        for playbook in map.playbooks {
+            for play in playbook.plays {
+                guard let read = (play.reads ?? []).first(where: { affected[$0] != nil }) else { continue }
+                wholePlays[play.name] = wholePlays[play.name] ?? "its settings use \(read), changed in \(affected[read]!)"
+                for index in impact.files.indices where impact.files[index].path == affected[read] {
+                    impact.files[index].outcome = .warning
+                }
+            }
+        }
+        for (play, reason) in wholePlays.sorted(by: { $0.key < $1.key }) {
+            impact.notes.append("Every task in the “\(play)” play is affected, since \(reason). Tags can't select a whole play, so run it in full: clear the tags and limit the run to its hosts.")
+        }
+
         for index in impact.files.indices where impact.files[index].outcome == .nothing
             && changedNames.values.contains(impact.files[index].path) {
             impact.files[index].detail += ". No task uses them"
@@ -229,13 +253,22 @@ nonisolated struct ChangeImpact: Sendable {
         // Results a changed task registers or sets change the tasks after it that use them,
         // in later plays too, since they stay with the host.
         let byID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
+        // What a task registers or sets stays with its hosts, so it reaches a later play only
+        // when that play runs on some of the same hosts.
+        let sharesHosts: (TaskMap.MappedTask, TaskMap.MappedTask) -> Bool = { a, b in
+            a.play == b.play || !Set(map.play(a.playbook, a.play)?.hosts ?? [])
+                .isDisjoint(with: map.play(b.playbook, b.play)?.hosts ?? [])
+        }
         var queue = Array(direct.keys)
         while let id = queue.popLast() {
             guard let task = byID[id] else { continue }
             let produced = task.registers + task.sets
             guard !produced.isEmpty else { continue }
-            for later in tasks where later.playbook == task.playbook && later.id > task.id && direct[later.id] == nil {
-                if let name = later.reads.first(where: { read in produced.contains { provides($0, read) } }) {
+            for later in tasks where later.playbook == task.playbook && later.id > task.id && direct[later.id] == nil
+                && sharesHosts(task, later) {
+                // Exact names only: a facts task or an include_vars that changed passes on what
+                // it sets, and what a vars file changed is already traced by name.
+                if let name = later.reads.first(where: produced.contains) {
                     add([later.id], "Uses \(name) from “\(task.name)”, which changed")
                     queue.append(later.id)
                 }
@@ -248,7 +281,7 @@ nonisolated struct ChangeImpact: Sendable {
         var support = Array(direct.keys)
         while let id = support.popLast() {
             guard let task = byID[id] else { continue }
-            let earlier = tasks.filter { $0.playbook == task.playbook && $0.id < task.id }
+            let earlier = tasks.filter { $0.playbook == task.playbook && $0.id < task.id && sharesHosts($0, task) }
             for read in Set(task.reads) {
                 let setters = earlier.filter { setter in (setter.registers + setter.sets).contains { provides($0, read) } }
                 let samePlay = setters.filter { $0.play == task.play }
@@ -326,7 +359,7 @@ nonisolated struct ChangeImpact: Sendable {
     }
 
     /// Whether a name a task sets gives a variable it reads. `*` is an include_vars whose
-    /// file couldn't be read; `ansible_*` is the facts a facts module gathers.
+    /// file couldn't be read; `ansible_*` is the facts setup and gather_facts gather.
     private static func provides(_ produced: String, _ read: String) -> Bool {
         produced == read || produced == "*" || (produced == "ansible_*" && read.hasPrefix("ansible_"))
     }

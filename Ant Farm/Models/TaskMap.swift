@@ -22,6 +22,8 @@ nonisolated struct TaskMap: Decodable, Sendable {
         var header: Span?
         /// Lines of each variable in the play's `vars:`.
         var variables: [String: [Int]] = [:]
+        /// Variables the play's keywords, such as `environment:`, read.
+        var reads: [String]?
     }
 
     /// Lines in one file where a change changes a task. Changes only within `inert`
@@ -103,6 +105,10 @@ nonisolated struct TaskMap: Decodable, Sendable {
     var variableFiles: [String: [String]]?
     var roles: [String]
     var changedVariables: [ChangedVariables]
+    /// Changed YAML files whose data is the same: only comments, blank lines, or layout changed.
+    var sameData: [String]?
+    /// Where removal hunks took out only whole tasks or role entries, by file.
+    var wholeRemovals: [String: [Int]]?
     var warnings: [String]
 
     func play(_ playbook: String, _ index: Int) -> Play? {

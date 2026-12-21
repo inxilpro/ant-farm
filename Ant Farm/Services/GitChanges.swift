@@ -30,6 +30,9 @@ nonisolated struct FileChange: Equatable, Sendable {
     /// Where a hunk only removed lines: the lines on either side of them. Kept apart from
     /// `lines`, since the removed lines may not have been inert even when their neighbors are.
     var removals: Set<Int> = []
+    /// Each hunk that only removed lines: its first and last old line, and its position in
+    /// the current file.
+    var removedHunks: [[Int]] = []
     /// Whether the diff showed lines; when false, the whole file counts as changed.
     var hasLineDetail = false
     /// Where the old version was saved, for files that have one.
@@ -127,7 +130,7 @@ nonisolated enum GitChanges {
     static func parseDiff(_ output: String) -> [FileChange] {
         var changes: [FileChange] = []
         var inHeader = false
-        var hunk: (start: Int, count: Int)?
+        var hunk: (start: Int, count: Int, oldStart: Int, oldCount: Int)?
 
         func finishHunk() {
             guard let current = hunk, !changes.isEmpty else { return }
@@ -136,6 +139,7 @@ nonisolated enum GitChanges {
             if current.count == 0 {
                 // Only removed lines: they were between `start` and the line after it.
                 changes[index].removals.formUnion([max(current.start, 1), current.start + 1])
+                changes[index].removedHunks.append([current.oldStart, current.oldStart + current.oldCount - 1, current.start])
             } else {
                 changes[index].lines.formUnion(current.start..<(current.start + current.count))
             }
@@ -178,8 +182,8 @@ nonisolated enum GitChanges {
                 finishHunk()
                 inHeader = false
                 changes[index].hasLineDetail = true
-                if let match = line.firstMatch(of: /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/) {
-                    hunk = (Int(match.1) ?? 0, match.2.flatMap { Int($0) } ?? 1)
+                if let match = line.firstMatch(of: /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/) {
+                    hunk = (Int(match.3) ?? 0, match.4.flatMap { Int($0) } ?? 1, Int(match.1) ?? 0, match.2.flatMap { Int($0) } ?? 1)
                 }
             }
         }

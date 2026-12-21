@@ -68,11 +68,13 @@ nonisolated struct TagCover: Equatable, Sendable {
         let redTasks = tasks.filter { !required.contains($0.id) && $0.weight > 0 }
         guard !blueTasks.isEmpty else {
             // Tasks tagged always run with any tags, and `--tags always` runs only them.
-            return TagCover(include: needsAlways ? ["always"] : [], skip: [], extra: [], untaggable: untaggable.sorted())
+            let extra = needsAlways ? redTasks.filter(alwaysRuns).map(\.id).sorted() : []
+            return TagCover(include: needsAlways ? ["always"] : [], skip: [], extra: extra, untaggable: untaggable.sorted())
         }
 
         // Each tag's blue and red tasks, as bit sets over those lists. Red tasks tagged always
-        // run whatever is chosen, so they cost every answer the same and only skip tags drop them.
+        // run whatever is chosen, so they cost every answer the same. They're never skipped:
+        // authors tag tasks always for what a run depends on, such as facts or a cache refresh.
         var blue: [String: BitSet] = [:]
         var red: [String: BitSet] = [:]
         var skipRed: [String: BitSet] = [:]
@@ -89,7 +91,9 @@ nonisolated struct TagCover: Equatable, Sendable {
                 for tag in usable(task) { red[tag, default: emptyRed].insert(index) }
             }
             if task.tags.contains("never") { avoid.insert(index) }
-            for tag in skippableTags(task) { skipRed[tag, default: emptyRed].insert(index) }
+            if !alwaysRuns(task) {
+                for tag in skippableTags(task) { skipRed[tag, default: emptyRed].insert(index) }
+            }
         }
 
         // Tags that select no required task can be skipped to drop the red tasks they select.
@@ -97,8 +101,9 @@ nonisolated struct TagCover: Equatable, Sendable {
         var skipTags: [String] = []
         if allowSkip {
             // Never skip a tag a required task has, even one that always runs.
+            // Nor a tag an always task has, since skipping it would drop that task too.
             let needed = Set(tasks.filter { required.contains($0.id) }.flatMap(usable))
-                .union(tasks.filter { required.contains($0.id) }.flatMap(\.tags))
+                .union(tasks.filter { required.contains($0.id) || alwaysRuns($0) }.flatMap(\.tags))
             for (tag, tasks) in skipRed where !needed.contains(tag) {
                 skippable.formUnion(tasks)
                 skipTags.append(tag)
@@ -168,13 +173,10 @@ nonisolated struct TagCover: Equatable, Sendable {
         task.tags.isEmpty ? ["untagged"] : task.tags.subtracting(ChangeImpact.specialTags)
     }
 
-    /// Tags that leave a task out with `--skip-tags`, which works on always tasks too.
+    /// Tags that leave a task out with `--skip-tags`. Never `always`, which also turns off
+    /// fact gathering.
     static func skippableTags(_ task: Candidate) -> Set<String> {
-        if task.tags.isEmpty { return ["untagged"] }
-        let tags = task.tags.subtracting(["all", "tagged", "untagged", "never"])
-        // Skipping always reads as skipping everything, so only when nothing else will do.
-        let others = tags.subtracting(["always"])
-        return others.isEmpty ? tags : others
+        task.tags.isEmpty ? ["untagged"] : task.tags.subtracting(ChangeImpact.specialTags)
     }
 
     /// Whether Ansible runs a task with these tags, following `Taggable.evaluate_tags`.

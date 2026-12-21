@@ -37,7 +37,17 @@ nonisolated enum ProcessRunner {
         process.standardError = stderr
         process.standardInput = FileHandle.nullDevice
 
-        return try await withCheckedThrowingContinuation { continuation in
+        // Cancelling the task stops the process, such as when Find Best Tags is cancelled.
+        let box = ProcessBox(process)
+        return try await withTaskCancellationHandler {
+            try await wait(for: box.process, stdout: stdout, stderr: stderr, timeout: timeout)
+        } onCancel: {
+            if box.process.isRunning { box.process.terminate() }
+        }
+    }
+
+    private static func wait(for process: Process, stdout: Pipe, stderr: Pipe, timeout: TimeInterval?) async throws -> ProcessResult {
+        try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
                     try process.run()
@@ -76,4 +86,9 @@ nonisolated enum ProcessRunner {
 
 private nonisolated final class DataBox: @unchecked Sendable {
     var data = Data()
+}
+
+private nonisolated final class ProcessBox: @unchecked Sendable {
+    let process: Process
+    init(_ process: Process) { self.process = process }
 }

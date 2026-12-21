@@ -50,7 +50,7 @@ nonisolated struct BestTags: Sendable {
             inventory: inventory,
             inventories: inventories.flatMap { $0 },
             extraArguments: extraArguments,
-            changes: changes.map { (root + "/" + $0.path, $0.oldCopy) },
+            changes: changes.map { (root + "/" + $0.path, $0.oldCopy, $0.removedHunks) },
             tools: tools,
             scratch: scratch
         )
@@ -106,11 +106,10 @@ nonisolated struct BestTags: Sendable {
             notes.append("“\(play)” has no hosts in this inventory, so its tasks are left out.")
         }
 
-        // A role reached twice in a play runs once, so its second copy costs nothing.
-        var seen = Set<String>()
-        let candidates: [TagCover.Candidate] = inPlaybook.map { task in
-            let first = seen.insert("\(task.play):\(task.file):\(task.line ?? 0)").inserted
-            return .init(id: task.id, tags: Set(task.tags), weight: hasHosts(task) && first ? 1 : 0)
+        // Every copy of a role reached twice in a play counts: tags can select one copy and not
+        // the other, so either may be the one that runs.
+        let candidates: [TagCover.Candidate] = inPlaybook.map {
+            .init(id: $0.id, tags: Set($0.tags), weight: hasHosts($0) ? 1 : 0)
         }
         let cover = TagCover.solve(tasks: candidates, required: requiredIDs)
         for id in cover.untaggable {
@@ -138,11 +137,18 @@ nonisolated struct BestTags: Sendable {
             cover: cover,
             impact: impact,
             tasks: requiredIDs.sorted().compactMap { byID[$0] }.map(item),
-            extra: cover.extra.compactMap { byID[$0] }.map(item),
+            // A role's copies in one play are listed once.
+            extra: uniqueCopies(cover.extra.compactMap { byID[$0] }).map(item),
             notes: notes,
             changedFileCount: changedFileCount
         )
     }
+}
+
+/// Tasks without the repeats a role reached twice in one play gives.
+private nonisolated func uniqueCopies(_ tasks: [TaskMap.MappedTask]) -> [TaskMap.MappedTask] {
+    var seen = Set<String>()
+    return tasks.filter { seen.insert("\($0.playbook):\($0.play):\($0.file):\($0.line ?? 0)").inserted }
 }
 
 /// Runs `Helpers/taskmap.py` with the Python that Ansible uses.
@@ -154,7 +160,7 @@ nonisolated enum TaskMapper {
         inventory: [String],
         inventories: [String],
         extraArguments: [String],
-        changes: [(path: String, old: URL?)],
+        changes: [(path: String, old: URL?, removed: [[Int]])],
         tools: AnsibleTools,
         scratch: URL
     ) async throws -> TaskMap {
@@ -170,9 +176,9 @@ nonisolated enum TaskMapper {
             "playbooks": playbooks,
             "inventory": inventory,
             // Without the flags that prompt, since nothing can answer.
-            "extra": extraArguments.filter { !AnsibleCommand.promptFlags.contains($0) },
+            "extra": withoutPrompts(extraArguments),
             "inventories": inventories.map { directory.appending(path: $0).path },
-            "changedFiles": changes.map { ["path": $0.path, "old": $0.old?.path as Any] },
+            "changedFiles": changes.map { ["path": $0.path, "old": $0.old?.path as Any, "removed": $0.removed] },
         ]
         try JSONSerialization.data(withJSONObject: request).write(to: requestURL)
 
@@ -194,6 +200,27 @@ nonisolated enum TaskMapper {
             throw AntFarmError.message("Couldn't map the playbook's tasks: \(failure.error)")
         }
         return try JSONDecoder().decode(TaskMap.self, from: data)
+    }
+
+    /// Extra arguments without the ones that prompt: the prompt flags, and vault IDs read
+    /// from a prompt (`--vault-id dev@prompt`).
+    static func withoutPrompts(_ arguments: [String]) -> [String] {
+        var result: [String] = []
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            if argument == "--vault-id", index + 1 < arguments.count, arguments[index + 1].hasSuffix("@prompt") || arguments[index + 1] == "prompt" {
+                index += 2
+                continue
+            }
+            if argument.hasPrefix("--vault-id="), argument.hasSuffix("@prompt") || argument == "--vault-id=prompt" {
+                index += 1
+                continue
+            }
+            if !AnsibleCommand.promptFlags.contains(argument) { result.append(argument) }
+            index += 1
+        }
+        return result
     }
 
     private struct MapperFailure: Decodable {

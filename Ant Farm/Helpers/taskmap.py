@@ -104,6 +104,8 @@ def main():
         "variableFiles": {name: sorted(files) for name, files in mapper.variable_files.items()},
         "roles": sorted(mapper.role_paths),
         "changedVariables": mapper.diff_variable_files(request.get("changedFiles", [])),
+        "sameData": same_data(request.get("changedFiles", [])),
+        "wholeRemovals": whole_removals(request.get("changedFiles", [])),
         "warnings": warnings,
     }
     with open(OUTPUT, "w") as f:
@@ -227,16 +229,26 @@ def lookup_files(value):
                 continue
             for arg in args:
                 if isinstance(arg, (nodes.Const, nodes.Add, nodes.Concat)):
-                    source = expression_source(arg).lstrip("./")
+                    # Only a leading ./ or ../, so .env keeps its dot.
+                    source = re.sub(r"^(\.\.?/)+", "", expression_source(arg))
                     parts = re.split(r"(\{\{.*?\}\})", source)
-                    expression = "".join("[^/]*" if i % 2 else re.escape(p) for i, p in enumerate(parts))
+                    if not "".join(p for i, p in enumerate(parts) if i % 2 == 0).strip("/"):
+                        found.add(ANY_DATA_FILE)
+                        continue
+                    literal = (lambda p: fnmatch.translate(p)[4:-3].replace(".*", "[^/]*")) if name == "fileglob" else re.escape
+                    expression = "".join("[^/]*" if i % 2 else literal(p) for i, p in enumerate(parts))
                     found.add("(^|/)" + expression + "$")
                 elif isinstance(arg, (nodes.List, nodes.Tuple)):
                     found |= lookup_files("{{ lookup('%s', %s) }}" % (name, ", ".join(
                         repr(i.value) for i in arg.items if isinstance(i, nodes.Const))))
                 else:
-                    found.add(".*")
+                    found.add(ANY_DATA_FILE)
     return found
+
+
+# A lookup whose name is all variables can read any file, but only data files: not task files,
+# docs, or other code.
+ANY_DATA_FILE = "(^|/)(files|templates)/"
 
 
 def expression_references(value, bare=False):
@@ -350,6 +362,72 @@ class Item:
     def header(self, child_keys):
         """Lines of this mapping outside its child lists, such as a block's when: or become:."""
         return subtract([self.start, self.end], self.child_items(child_keys))
+
+
+def compose(path):
+    import yaml
+    with open(path, encoding="utf-8") as f:
+        return yaml.compose(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
+def same_data(changed):
+    """Changed YAML files whose data didn't change: only comments, blank lines, or layout."""
+    same = []
+    for entry in changed:
+        path, old = entry["path"], entry.get("old")
+        if not old or not path.endswith((".yml", ".yaml")) or not os.path.exists(path):
+            continue
+        try:
+            if node_value(compose(path)) == node_value(compose(old)):
+                same.append(os.path.realpath(path))
+        except Exception:
+            continue
+    return same
+
+
+# Lists whose items are tasks or role entries.
+ITEM_LISTS = ("tasks", "pre_tasks", "post_tasks", "handlers", "block", "rescue", "always", "roles", "dependencies")
+
+
+def whole_removals(changed):
+    """For each file, where hunks removed only whole tasks or role entries (by their new-side
+    position). Removing a task changes nothing on servers that are up to date, so its
+    neighbors don't need to run."""
+    import yaml
+    result = {}
+    for entry in changed:
+        old = entry.get("old")
+        if not old or not entry.get("removed"):
+            continue
+        try:
+            root = compose(old)
+            with open(old, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except Exception:
+            continue
+        items = []
+
+        def walk(node, listed):
+            if isinstance(node, yaml.SequenceNode):
+                for child in node.value:
+                    if listed:
+                        items.append((child.start_mark.line + 1, end_line(child)))
+                    walk(child, False)
+            elif isinstance(node, yaml.MappingNode):
+                for key, value in node.value:
+                    walk(value, getattr(key, "value", None) in ITEM_LISTS)
+
+        walk(root, isinstance(root, yaml.SequenceNode))
+        positions = []
+        for start, end, position in entry["removed"]:
+            inside = [(a, b) for a, b in items if start <= a and b <= end]
+            significant = [n for n in range(start, end + 1)
+                           if n <= len(lines) and lines[n - 1].strip() and not lines[n - 1].strip().startswith("#")]
+            if significant and all(any(a <= n <= b for a, b in inside) for n in significant):
+                positions.append(position)
+        if positions:
+            result[os.path.realpath(entry["path"])] = positions
+    return result
 
 
 def role_entries(path, is_meta):
@@ -536,6 +614,7 @@ class Mapper:
                 if key in PLAY_CHILDREN or key in ("vars", "vars_files", "vars_prompt", "name", "tags"):
                     continue
                 context.reads |= expression_references(value)
+        entry["plays"][-1]["reads"] = sorted(context.reads)
 
         for role in play.get_roles():
             for each in [role] + list(role.get_all_dependencies()):
@@ -603,7 +682,8 @@ class Mapper:
         bare = {"assert": ("that",), "debug": ("var",)}.get(task.action.split(".")[-1], ())
         for key in bare:
             reads |= expression_references(args.get(key), bare=True)
-        reads |= self.parent_reads(task) | self._entry_reads | context.reads
+        # The play's own keywords are reported with the play: they need the whole play.
+        reads |= self.parent_reads(task) | self._entry_reads
         if task.register:
             # A name, or in ansible-core 2.22 and later, a mapping of names to what they hold.
             names = task.register.keys() if isinstance(task.register, dict) else [task.register]
@@ -616,9 +696,12 @@ class Mapper:
                     self.define(name, value)
         elif module == "include_vars":
             record["sets"] += self.include_vars_names(task, context, record)
-        elif module in ("setup", "gather_facts") or module.endswith("_facts"):
-            # Facts: ansible_facts.packages, and the ansible_* names facts inject.
+        elif module in ("setup", "gather_facts"):
+            # The ansible_* names facts inject, and ansible_facts.
             record["sets"] += ["ansible_facts", "ansible_*"]
+        elif module.endswith("_facts"):
+            # Such as ansible_facts.packages from package_facts.
+            record["sets"].append("ansible_facts")
         for name, value in (task.vars or {}).items():
             self.define(name, value)
 
@@ -669,10 +752,18 @@ class Mapper:
                     names |= {str(n) for n in data}
                     for name, value in data.items():
                         self.define(name, value)
-        if unknown or len(context.hosts) > MAX_HOSTS:
-            # Unknown names: treat it as setting anything later tasks read.
-            names.add("*")
-            record["patterns"] = sorted(set(record["patterns"]) | pattern_for(search, "vars", raw))
+        if unknown or (len(context.hosts) > MAX_HOSTS and "{{" in raw):
+            # Unknown file: it sets what any vars file it could name defines. Only vars folders,
+            # so the pattern never matches the task files themselves.
+            patterns = pattern_for(search, "vars", raw, subs=["vars"])
+            record["patterns"] = sorted(set(record["patterns"]) | patterns)
+            matched = self.matching_files(search, patterns, subs=("vars",))
+            for file in matched:
+                self.var_files.add(file)
+                names |= set(raw_names(file))
+            if not matched:
+                # Nothing it could load is known, so it may set anything later tasks read.
+                names.add("*")
         return sorted(names)
 
     def parent_reads(self, task):
@@ -797,7 +888,7 @@ class Mapper:
                     patterns |= pattern_for(search, kind, source)
         else:
             hosts = context.hosts[:MAX_HOSTS] or [None]
-            if len(context.hosts) > MAX_HOSTS:
+            if len(context.hosts) > MAX_HOSTS and host_dependent(task, sources):
                 # The other hosts may name other files, so fall back to what any name could be.
                 unresolved = True
                 for source in sources:
@@ -864,13 +955,13 @@ class Mapper:
         record["patterns"] = sorted(patterns)
         record["unresolved"] = sorted(set(unknown))
 
-    def matching_files(self, search, patterns):
+    def matching_files(self, search, patterns, subs=("templates", "files")):
         if not patterns:
             return []
         regexes = [re.compile(p) for p in patterns]
         found = set()
         for base in search:
-            for sub in ("templates", "files"):
+            for sub in subs:
                 for path in walk_files(os.path.join(base, sub)):
                     if any(r.match(path) for r in regexes):
                         found.add(path)
@@ -963,12 +1054,16 @@ class Mapper:
         include a different file."""
         import ansible.constants as C
         if task.action in C._ACTION_INCLUDE_ROLE:
+            # A role that includes itself would never end.
+            key = ("role", str(getattr(task, "_role_name", None) or task.args.get("name")))
+            if key in self._including:
+                return
             try:
                 blocks, _ = task.get_block_list(play=context.play, variable_manager=self.variable_manager, loader=self.loader)
             except Exception as error:
                 self.unexpanded(record, error)
                 return
-            self.walk_included(blocks, context, record, ("role", record["id"]))
+            self.walk_included(blocks, context, record, key)
             return
 
         from ansible.playbook.helpers import load_list_of_blocks
@@ -976,7 +1071,7 @@ class Mapper:
         paths = set()
         failure = None
         hosts = context.hosts[:MAX_HOSTS] or [None]
-        if len(context.hosts) > MAX_HOSTS:
+        if len(context.hosts) > MAX_HOSTS and host_dependent(task, [raw]):
             failure = "it has more than %d hosts" % MAX_HOSTS
         for host in hosts:
             try:
@@ -994,7 +1089,13 @@ class Mapper:
             except Exception as error:
                 failure = failure or first_line(error)
         if failure:
-            self.unexpanded(record, failure)
+            # Every file the name could be, so changes to the variables they read are traced too.
+            possible = self.possible_task_files(task, raw)
+            if possible:
+                record["unexpanded"] = True
+                paths |= possible
+            else:
+                self.unexpanded(record, failure)
         for path in sorted(paths):
             if path in self._including:
                 continue
@@ -1007,6 +1108,23 @@ class Mapper:
                 self.unexpanded(record, error)
                 continue
             self.walk_included(blocks, context, record, path)
+
+    def possible_task_files(self, task, raw):
+        """Task files next to the including file or in its role's tasks that a name with unknown
+        parts could be."""
+        if not isinstance(raw, str) or "{{" not in raw:
+            return set()
+        file, _ = position(task)
+        folders = {os.path.dirname(file)} if file else set()
+        if task._role is not None:
+            folders.add(os.path.join(task._role._role_path, "tasks"))
+        regexes = [re.compile(p) for p in pattern_for(sorted(folders), "", raw, subs=[""])]
+        found = set()
+        for folder in folders:
+            for path in walk_files(folder):
+                if path != file and path.endswith((".yml", ".yaml")) and any(r.match(path) for r in regexes):
+                    found.add(path)
+        return found
 
     def walk_included(self, blocks, context, record, key):
         # An include that includes itself would never end.
@@ -1118,11 +1236,15 @@ class Mapper:
                      **{k: v for k, v in entry.items() if k not in keywords and k != "vars"}),
             )
             (new_rest, new_vars), (old_rest, old_vars) = split(new), split(was)
-            if new_rest != old_rest:
+            # Tags (and a name beside role:) only decide which tags reach the role's tasks,
+            # not what those tasks do.
+            label = lambda rest, entry: {k: v for k, v in rest.items()
+                                         if k != "tags" and not (k == "name" and "role" in entry)}
+            if label(new_rest, new) != label(old_rest, was):
                 continue
             changed = changed_names(old_vars, new_vars)
-            if changed:
-                names |= changed
+            names |= changed
+            if changed or new != was:
                 quiet.append([node.start_mark.line + 1, end_line(node)])
         if not quiet:
             return None
@@ -1321,7 +1443,14 @@ def inventory_snapshot(loader, path):
     return snapshot
 
 
-def pattern_for(search, kind, source, glob=False):
+def host_dependent(task, sources):
+    """Whether a task's file names or loop items could differ between hosts."""
+    loop = task.loop if task.loop is not None else ""
+    return any(isinstance(s, str) and "{{" in s for s in sources) or "{{" in str(loop) \
+        or (task.loop_with is not None and not isinstance(task.loop, list))
+
+
+def pattern_for(search, kind, source, glob=False, subs=None):
     """Regexes for the files a source with unknown parts could name. A part only matches across
     folders when the source has a slash in it outside its template expressions."""
     if not isinstance(source, str) or not source:
@@ -1341,12 +1470,16 @@ def pattern_for(search, kind, source, glob=False):
                 pieces.append(re.escape(part))
         expression = "".join(pieces)
     if expression.strip("[^/]*") == "":
+        # A name with no literal part: only files in the folder its kind reads from, not the
+        # task files beside it.
         expression = "[^/]+"
+        if kind and subs is None:
+            subs = [kind]
     prefixes = []
     if source.startswith("/"):
         return {"^" + expression + "$"}
     for base in search:
-        for sub in ([kind, ""] if kind else [""]):
+        for sub in (subs if subs is not None else [kind, ""] if kind else [""]):
             prefixes.append(re.escape(os.path.realpath(os.path.join(base, sub)).rstrip("/") + "/"))
     _ = literal
     return {"^" + prefix + expression + "$" for prefix in prefixes}
