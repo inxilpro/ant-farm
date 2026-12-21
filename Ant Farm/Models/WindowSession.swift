@@ -95,6 +95,8 @@ final class WindowSession {
     func applyPendingLink() {
         guard let workspace, !workspace.isDiscovering, let link = app?.takeLink(for: workspace.directory) else { return }
         bringToFront()
+        // A finished run's command and report would hide the command the link sets up.
+        clearRun()
         Task {
             let problems = await workspace.apply(link)
             guard !problems.isEmpty else { return }

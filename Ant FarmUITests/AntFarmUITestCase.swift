@@ -71,8 +71,12 @@ class AntFarmUITestCase: XCTestCase {
 
     /// The command the run pane shows.
     @MainActor var command: XCUIElement {
-        // Selectable text is reported as a text inside a text, and only the inner one's value keeps up.
-        window.staticTexts["command"].staticTexts.firstMatch
+        // Before macOS 27, selectable text is reported as a text inside a text, and only the
+        // inner one's value keeps up.
+        let outer = window.staticTexts["command"]
+        _ = outer.waitForExistence(timeout: 10)
+        let inner = outer.staticTexts.firstMatch
+        return inner.exists ? inner : outer
     }
 
     @MainActor var runButton: XCUIElement { window.toolbars.buttons["Run"] }

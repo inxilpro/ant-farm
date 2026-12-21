@@ -41,6 +41,19 @@ final class LinkUITests: AntFarmUITestCase {
     }
 
     @MainActor
+    func testLinkCarriesEverySetting() {
+        launchWorkspace()
+        waitForCommand(containing: "deploy.yml")
+
+        app.open(URL(string: "antfarm://open?path=\(fixture.folder.path)&inventory=hosts&playbook=site.yml&limit=web,!web2&tags=nginx&skip-tags=setup&forks=3&mode=live&args=-e%20env=staging")!)
+
+        waitForCommand(containing: "ansible-playbook -i hosts --diff --tags nginx --skip-tags setup --limit 'web,!web2' --forks 3 -e env=staging site.yml", timeout: 10)
+        XCTAssertEqual(window.popUpButtons["Playbook"].value as? String, "site.yml")
+        waitForValue("Included", of: tagRow("nginx"))
+        waitForValue("Excluded", of: tagRow("setup"))
+    }
+
+    @MainActor
     func testReportsWhatDoesNotApply() {
         launchWorkspace()
 
