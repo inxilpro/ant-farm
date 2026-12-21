@@ -86,9 +86,39 @@ struct TagCoverTests {
             task(5, ["y"]),
         ]
         let cover = TagCover.solve(tasks: tasks, required: [1, 2, 3])
-        #expect(cover.include == ["x"])
-        #expect(cover.untaggable == [2])
+        #expect(cover.include == ["untagged", "x"])
+        #expect(cover.untaggable.isEmpty)
         #expect(cover.extra.isEmpty)
+    }
+
+    /// `--tags always` runs only the tasks tagged always.
+    @Test func selectsAlwaysWhenOnlyAlwaysTasksAreNeeded() {
+        let cover = TagCover.solve(tasks: [task(1, ["always", "facts"]), task(2, ["x"])], required: [1])
+        #expect(cover.include == ["always"])
+        #expect(!TagCover.runs(["x"], include: cover.include, skip: cover.skip))
+    }
+
+    /// A tag that would also run a task tagged never loses to one that doesn't, even at a higher cost.
+    @Test func avoidsTagsThatRunNeverTasks() {
+        let tasks = [
+            task(1, ["db", "db-config"]),
+            task(2, ["db-config"]),
+            task(3, ["db", "never", "db-reset"]),
+        ]
+        let cover = TagCover.solve(tasks: tasks, required: [1], allowSkip: false)
+        #expect(cover.include == ["db-config"])
+        #expect(cover.extra == [2])
+    }
+
+    /// Tasks tagged always run whatever is chosen, so they're extra unless a skip tag drops them.
+    @Test func countsAndSkipsUnneededAlwaysTasks() {
+        let tasks = [task(1, ["deploy"]), task(2, ["always", "facts"])]
+        let plain = TagCover.solve(tasks: tasks, required: [1], allowSkip: false)
+        #expect(plain.extra == [2])
+        let cover = TagCover.solve(tasks: tasks, required: [1])
+        #expect(cover.skip == ["facts"])
+        #expect(cover.extra.isEmpty)
+        #expect(!TagCover.runs(["always", "facts"], include: cover.include, skip: cover.skip))
     }
 
     /// Greedy choosing takes "x" first (5 required tasks for 1 extra), then needs "c" for
@@ -171,6 +201,12 @@ struct ChangeImpactTests {
         #expect(Set(changed.required.keys) == [1])
     }
 
+    /// Removing a `when:` after `tags:` leaves only inert lines around where it was.
+    @Test func countsLinesRemovedNextToTagsOrName() {
+        let impact = analyze([FileChange(path: "roles/nginx/tasks/main.yml", kind: .modified, removals: [13, 14], hasLineDetail: true)])
+        #expect(Set(impact.required.keys) == [1])
+    }
+
     /// conf_dir changed in defaults; site_dir is defined from it, and task 1 reads site_dir.
     @Test func followsVariablesDefinedFromChangedOnes() {
         let impact = analyze([FileChange(path: "roles/nginx/defaults/main.yml", kind: .modified, lines: [2], hasLineDetail: true)])
@@ -248,11 +284,19 @@ struct GitChangesTests {
         """
         let changes = GitChanges.parseDiff(diff)
         #expect(changes.map(\.path) == ["roles/web/tasks/main.yml", "new.j2", "gone.yml", "empty.txt"])
-        #expect(changes[0].lines == [3, 4, 11, 12])
+        // Comments count: one may be inside a block of text.
+        #expect(changes[0].lines == [3, 4, 19])
+        #expect(changes[0].removals == [11, 12])
         #expect(changes[1].kind == .added)
         #expect(changes[2].kind == .deleted)
         #expect(changes[3].kind == .added)
         #expect(!changes[3].hasLineDetail)
+    }
+
+    /// git ends a path that has a space with a tab on the ---/+++ lines.
+    @Test func dropsTheTabAfterPathsWithSpaces() {
+        let diff = "diff --git a/my role/a.yml b/my role/a.yml\nindex 1..2 100644\n--- a/my role/a.yml\t\n+++ b/my role/a.yml\t\n@@ -1 +1 @@\n-x\n+y\n"
+        #expect(GitChanges.parseDiff(diff).map(\.path) == ["my role/a.yml"])
     }
 
     @Test func unquotesPaths() {

@@ -24,10 +24,12 @@ nonisolated struct FileChange: Equatable, Sendable {
     /// Relative to the top of the repository.
     var path: String
     var kind: Kind
-    /// Lines in the current file that changed. A hunk that only removed lines touches the
-    /// lines on either side of where they were. Empty for deleted files and files git
+    /// Lines in the current file that changed. Empty for deleted files and files git
     /// treats as binary, which count as changed throughout.
     var lines: Set<Int> = []
+    /// Where a hunk only removed lines: the lines on either side of them. Kept apart from
+    /// `lines`, since the removed lines may not have been inert even when their neighbors are.
+    var removals: Set<Int> = []
     /// Whether the diff showed lines; when false, the whole file counts as changed.
     var hasLineDetail = false
     /// Where the old version was saved, for files that have one.
@@ -95,7 +97,11 @@ nonisolated enum GitChanges {
             base = "HEAD"
         }
 
-        let diff = try await run(["diff", "--no-renames", "--no-color", "--no-ext-diff", "-U0", base, "--"], in: directory)
+        // Fixed prefixes, whatever diff.mnemonicPrefix or diff.noprefix say.
+        let diff = try await run([
+            "diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+            "--src-prefix=a/", "--dst-prefix=b/", "-U0", base, "--",
+        ], in: directory)
         var changes = parseDiff(diff)
         let untracked = try await run(["ls-files", "--others", "--exclude-standard", "-z"], in: directory)
         for path in untracked.split(separator: "\0") where !path.isEmpty {
@@ -116,29 +122,20 @@ nonisolated enum GitChanges {
         return changes
     }
 
-    /// Parses `git diff -U0` output into the lines that changed in each file.
-    ///
-    /// In YAML files, hunks that only change blank lines and comments don't count.
+    /// Parses `git diff -U0` output into the lines that changed in each file. Every hunk
+    /// counts, even one that only changes a comment, which may be inside a block of text.
     static func parseDiff(_ output: String) -> [FileChange] {
         var changes: [FileChange] = []
         var inHeader = false
-        var hunk: (start: Int, count: Int, added: [String], removed: [String])?
+        var hunk: (start: Int, count: Int)?
 
         func finishHunk() {
             guard let current = hunk, !changes.isEmpty else { return }
             hunk = nil
             let index = changes.count - 1
-            let path = changes[index].path.lowercased()
-            if path.hasSuffix(".yml") || path.hasSuffix(".yaml") {
-                let quiet: (String) -> Bool = { line in
-                    let trimmed = line.trimmingCharacters(in: .whitespaces)
-                    return trimmed.isEmpty || trimmed.hasPrefix("#")
-                }
-                if current.added.allSatisfy(quiet) && current.removed.allSatisfy(quiet) { return }
-            }
             if current.count == 0 {
                 // Only removed lines: they were between `start` and the line after it.
-                changes[index].lines.formUnion([max(current.start, 1), current.start + 1])
+                changes[index].removals.formUnion([max(current.start, 1), current.start + 1])
             } else {
                 changes[index].lines.formUnion(current.start..<(current.start + current.count))
             }
@@ -165,12 +162,13 @@ nonisolated enum GitChanges {
                 } else if line.hasPrefix("deleted file mode") {
                     changes[index].kind = .deleted
                 } else if line.hasPrefix("+++ ") {
-                    let target = line.dropFirst(4)
+                    // git ends a path that has a space in it with a tab.
+                    let target = line.dropFirst(4).trimmingSuffix("\t")
                     if target != "/dev/null" {
                         changes[index].path = unquote(String(target.hasPrefix("b/") ? target.dropFirst(2) : target))
                     }
                 } else if line.hasPrefix("--- ") {
-                    let source = line.dropFirst(4)
+                    let source = line.dropFirst(4).trimmingSuffix("\t")
                     if source != "/dev/null", changes[index].kind == .deleted {
                         changes[index].path = unquote(String(source.hasPrefix("a/") ? source.dropFirst(2) : source))
                     }
@@ -181,13 +179,7 @@ nonisolated enum GitChanges {
                 inHeader = false
                 changes[index].hasLineDetail = true
                 if let match = line.firstMatch(of: /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/) {
-                    hunk = (Int(match.1) ?? 0, match.2.flatMap { Int($0) } ?? 1, [], [])
-                }
-            } else if hunk != nil {
-                if line.hasPrefix("+") {
-                    hunk?.added.append(String(line.dropFirst()))
-                } else if line.hasPrefix("-") {
-                    hunk?.removed.append(String(line.dropFirst()))
+                    hunk = (Int(match.1) ?? 0, match.2.flatMap { Int($0) } ?? 1)
                 }
             }
         }
@@ -226,5 +218,11 @@ nonisolated enum GitChanges {
             throw AntFarmError.message(Discovery.failure("git \(arguments.first ?? "")", result))
         }
         return result.output
+    }
+}
+
+private nonisolated extension Substring {
+    func trimmingSuffix(_ suffix: String) -> Substring {
+        hasSuffix(suffix) ? dropLast(suffix.count) : self
     }
 }

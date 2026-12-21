@@ -57,10 +57,13 @@ nonisolated struct ChangeImpact: Sendable {
             var detail: [String] = []
             var outcome = FileReport.Outcome.nothing
             let wholeFile = !change.hasLineDetail
+            let quiet = map.changedVariables.first { $0.file == path }?.quiet ?? []
+            let loud: (Int) -> Bool = { line in !quiet.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] } }
             let changedLine: (TaskMap.Span) -> Int? = { span in
                 guard span.file == path else { return nil }
                 if wholeFile { return span.ranges.first?.first }
-                return change.lines.sorted().first { span.covers($0) }
+                return change.lines.sorted().first { loud($0) && span.covers($0) }
+                    ?? change.removals.sorted().first { loud($0) && span.contains($0) }
             }
 
             // Lines in a task, or in a block, import, or role entry around it.
@@ -85,7 +88,7 @@ nonisolated struct ChangeImpact: Sendable {
             for playbook in map.playbooks {
                 for play in playbook.plays {
                     guard let header = play.header, header.file == path else { continue }
-                    let lines = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 ? Array($0[0]...$0[1]) : [] }) : change.lines
+                    let lines = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 ? Array($0[0]...$0[1]) : [] }) : change.lines.union(change.removals)
                     var varHit = false
                     for (variable, range) in play.variables where range.count == 2 && lines.contains(where: { range[0] <= $0 && $0 <= range[1] }) {
                         changedNames[variable] = changedNames[variable] ?? name
@@ -123,11 +126,27 @@ nonisolated struct ChangeImpact: Sendable {
                 }
             }
 
+            // Variables whose values read the file, such as with lookup('file', ...).
+            let readBy = (map.variableFiles ?? [:]).filter { $0.value.contains { endMatches($0, path) } }.keys.sorted()
+            if !readBy.isEmpty {
+                for variable in readBy { changedNames[variable] = changedNames[variable] ?? name }
+                detail.append("Read by \(list(readBy, limit: 6))")
+            }
+
             // Variables.
             if let variables = map.changedVariables.first(where: { $0.file == path }) {
                 if variables.unknown {
                     outcome = .warning
-                    detail.append("Couldn't read which variables changed\(variables.reason.map { ": \($0)" } ?? ""). Check what uses it by hand.")
+                    let reason = variables.reason.map { ": \($0)" } ?? ""
+                    if variables.names.isEmpty {
+                        // Nothing says what it holds, so nothing is safe to leave out.
+                        add(tasks.map(\.id), "Couldn't read \(name)")
+                        hits = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, "Couldn't read \(name)") })
+                        detail.append("Couldn't read it\(reason), so every task runs")
+                    } else {
+                        for variable in variables.names { changedNames[variable] = changedNames[variable] ?? name }
+                        detail.append("Couldn't compare it\(reason), so everything it defines counts as changed: \(list(variables.names, limit: 6))")
+                    }
                 } else {
                     for variable in variables.names {
                         changedNames[variable] = changedNames[variable] ?? name
@@ -149,7 +168,7 @@ nonisolated struct ChangeImpact: Sendable {
             }
 
             if !hits.isEmpty {
-                outcome = .tasks
+                if outcome != .warning { outcome = .tasks }
                 if detail.isEmpty {
                     var seen = Set<String>()
                     let names = hits.keys.sorted()
@@ -162,7 +181,7 @@ nonisolated struct ChangeImpact: Sendable {
                 if !fallback.isEmpty {
                     add(fallback, explanation)
                     hits = Dictionary(uniqueKeysWithValues: fallback.map { ($0, explanation) })
-                    outcome = .tasks
+                    outcome = kind == .warning ? .warning : .tasks
                 }
                 outcome = fallback.isEmpty ? kind : outcome
                 detail.append(explanation)
@@ -197,7 +216,7 @@ nonisolated struct ChangeImpact: Sendable {
                 add([task.id], reason)
                 for index in impact.files.indices where impact.files[index].path == affected[first] {
                     if !impact.files[index].taskIDs.contains(task.id) { impact.files[index].taskIDs.append(task.id) }
-                    impact.files[index].outcome = .tasks
+                    if impact.files[index].outcome != .warning { impact.files[index].outcome = .tasks }
                 }
             }
         }
@@ -207,32 +226,37 @@ nonisolated struct ChangeImpact: Sendable {
             impact.files[index].detail += ". No task uses them"
         }
 
-        // Results a changed task registers or sets change the tasks after it that use them.
+        // Results a changed task registers or sets change the tasks after it that use them,
+        // in later plays too, since they stay with the host.
         let byID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
         var queue = Array(direct.keys)
         while let id = queue.popLast() {
             guard let task = byID[id] else { continue }
-            let produced = Set(task.registers + task.sets)
+            let produced = task.registers + task.sets
             guard !produced.isEmpty else { continue }
-            for later in tasks where later.playbook == task.playbook && later.play == task.play && later.id > task.id && direct[later.id] == nil {
-                if let name = later.reads.first(where: produced.contains) {
+            for later in tasks where later.playbook == task.playbook && later.id > task.id && direct[later.id] == nil {
+                if let name = later.reads.first(where: { read in produced.contains { provides($0, read) } }) {
                     add([later.id], "Uses \(name) from “\(task.name)”, which changed")
                     queue.append(later.id)
                 }
             }
         }
 
-        // To run, a task needs the tasks that register what it reads, and the include it's in.
+        // To run, a task needs the tasks before it that set what it reads (the nearest play
+        // that sets each one), and the include it's in.
         impact.required = direct
         var support = Array(direct.keys)
         while let id = support.popLast() {
             guard let task = byID[id] else { continue }
-            let reads = Set(task.reads)
-            for earlier in tasks where earlier.playbook == task.playbook && earlier.play == task.play && earlier.id < task.id {
-                guard impact.required[earlier.id] == nil,
-                      let name = (earlier.registers + earlier.sets).first(where: reads.contains) else { continue }
-                impact.required[earlier.id] = ["Sets \(name), which “\(task.name)” uses"]
-                support.append(earlier.id)
+            let earlier = tasks.filter { $0.playbook == task.playbook && $0.id < task.id }
+            for read in Set(task.reads) {
+                let setters = earlier.filter { setter in (setter.registers + setter.sets).contains { provides($0, read) } }
+                let samePlay = setters.filter { $0.play == task.play }
+                let nearest = samePlay.isEmpty ? setters.filter { $0.play == setters.map(\.play).max() } : samePlay
+                for setter in nearest where impact.required[setter.id] == nil {
+                    impact.required[setter.id] = ["Sets \(read), which “\(task.name)” uses"]
+                    support.append(setter.id)
+                }
             }
             if let include = task.includedBy, impact.required[include] == nil {
                 impact.required[include] = ["Includes “\(task.name)”"]
@@ -253,12 +277,28 @@ nonisolated struct ChangeImpact: Sendable {
         if isTaskFile {
             return ([], "Doesn't change what any task does", .nothing)
         }
+        let file = (name as NSString).lastPathComponent
+        if ["requirements.yml", "requirements.yaml"].contains(file) {
+            let outside = Set(map.tasks.compactMap(\.roleDir).filter { !$0.hasPrefix(root + "/") })
+                .map { ($0 as NSString).lastPathComponent }.sorted()
+            return ([], "Galaxy role or collection versions changed. Install them, then check what changed in "
+                + (outside.isEmpty ? "the roles and collections it lists" : list(outside, limit: 6)), .warning)
+        }
+        // A role that's a git submodule changes as a whole.
+        if let roleDir = map.roles.first(where: { $0 == path }) {
+            let roleName = (roleDir as NSString).lastPathComponent
+            return (map.tasks.filter { $0.roleDir == roleDir }.map(\.id), "The \(roleName) role changed, so all of its tasks", .tasks)
+        }
         if let roleDir = map.roles.first(where: { path.hasPrefix($0 + "/") }) {
             let inRole = map.tasks.filter { $0.roleDir == roleDir }
             let roleName = (roleDir as NSString).lastPathComponent
             let part = path.dropFirst(roleDir.count + 1).split(separator: "/").first.map(String.init) ?? ""
             if ["library", "module_utils"].contains(part) || part.hasSuffix("_plugins") {
                 return (inRole.map(\.id), "Code the \(roleName) role runs, so all of its tasks", .tasks)
+            }
+            // A tasks file no task came from may be one an include couldn't work out.
+            if part == "tasks", inRole.contains(where: { $0.unexpanded == true }) {
+                return (inRole.map(\.id), "An include in \(roleName) may load it, so all of the role's tasks", .warning)
             }
             if ["templates", "files"].contains(part) || !["tasks", "handlers", "meta", "defaults", "vars"].contains(part) {
                 let unsure = inRole.filter { !$0.unresolved.isEmpty || $0.unexpanded == true }
@@ -269,10 +309,13 @@ nonisolated struct ChangeImpact: Sendable {
             return ([], ["templates", "files"].contains(part) ? "No task uses it" : "Doesn't change what any task does", .nothing)
         }
         let components = name.split(separator: "/").map(String.init)
+        let unexpanded = map.tasks.filter { $0.unexpanded == true && $0.roleDir == nil }
+        if !unexpanded.isEmpty, file.hasSuffix(".yml") || file.hasSuffix(".yaml") {
+            return (unexpanded.map(\.id), "An include may load it, so the includes Ant Farm couldn't work out", .warning)
+        }
         if let index = components.firstIndex(of: "roles"), index + 1 < components.count {
             return ([], "The \(components[index + 1]) role isn't used by these playbooks", .nothing)
         }
-        let file = (name as NSString).lastPathComponent
         if file == "ansible.cfg" {
             return ([], "Ansible's settings changed. Check whether that changes what tasks do.", .warning)
         }
@@ -280,6 +323,17 @@ nonisolated struct ChangeImpact: Sendable {
             return ([], "Plugin code. Check which tasks use it.", .warning)
         }
         return ([], "Not used by Ansible", .nothing)
+    }
+
+    /// Whether a name a task sets gives a variable it reads. `*` is an include_vars whose
+    /// file couldn't be read; `ansible_*` is the facts a facts module gathers.
+    private static func provides(_ produced: String, _ read: String) -> Bool {
+        produced == read || produced == "*" || (produced == "ansible_*" && read.hasPrefix("ansible_"))
+    }
+
+    private static func endMatches(_ pattern: String, _ path: String) -> Bool {
+        guard let regex = try? Regex(pattern) else { return true }
+        return path.firstMatch(of: regex) != nil
     }
 
     private static func matches(_ pattern: String, _ path: String) -> Bool {

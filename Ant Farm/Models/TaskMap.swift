@@ -32,8 +32,13 @@ nonisolated struct TaskMap: Decodable, Sendable {
         var inert: [[Int]]
 
         func covers(_ line: Int) -> Bool {
+            contains(line) && !inert.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] }
+        }
+
+        /// Whether the line is inside, inert or not. Lines were removed next to a removal's
+        /// position, so a removed `when:` beside `tags:` still counts.
+        func contains(_ line: Int) -> Bool {
             ranges.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] }
-                && !inert.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] }
         }
     }
 
@@ -83,6 +88,9 @@ nonisolated struct TaskMap: Decodable, Sendable {
         var addedHosts: [String]?
         /// Hosts or groups were added, removed, or regrouped.
         var membership: Bool?
+        /// Role entries whose only changes are to `names`, so a change on their lines counts
+        /// only for the tasks that read those names.
+        var quiet: [[Int]]?
     }
 
     var playbooks: [Playbook]
@@ -91,6 +99,8 @@ nonisolated struct TaskMap: Decodable, Sendable {
     var templates: [String: Template]
     /// Each variable and the variables its definitions read.
     var variables: [String: [String]]
+    /// Regexes for files that variables read through lookups, matched against a path's end.
+    var variableFiles: [String: [String]]?
     var roles: [String]
     var changedVariables: [ChangedVariables]
     var warnings: [String]

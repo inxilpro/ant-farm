@@ -37,6 +37,7 @@ final class Workspace {
     var selectedPlaybookPath: String? {
         didSet {
             guard selectedPlaybookPath != oldValue else { return }
+            foundTags = []
             whatRunsChanged()
             save()
             if !suppressLoads {
@@ -55,6 +56,9 @@ final class Workspace {
     private(set) var tags: [String] = []
     private(set) var isLoadingTags = false
     private(set) var tagsError: String?
+    /// Tags Find Best Tags chose that `--list-tags` may not show, such as ones only on
+    /// tasks a dynamic include loads.
+    @ObservationIgnored private var foundTags: Set<String> = []
 
     // Plan
     private(set) var plan: RunPlan?
@@ -159,8 +163,8 @@ final class Workspace {
         do {
             let loaded = try await Discovery.tags(for: playbook, inventory: selectedInventory, in: directory, tools: tools)
             guard playbook.path == selectedPlaybookPath else { return }
-            tags = loaded
-            tagSelection.keep(only: Set(loaded))
+            tags = (loaded + foundTags.filter { !loaded.contains($0) }).sorted(by: InventoryContents.order)
+            tagSelection.keep(only: Set(tags))
         } catch {
             guard playbook.path == selectedPlaybookPath else { return }
             tags = []
@@ -361,12 +365,31 @@ final class Workspace {
         guard let playbook = best.playbook, !best.cover.include.isEmpty else { return false }
         let switched = playbook != selectedPlaybookPath
         if switched {
+            registerPlaybookUndo(selectedPlaybookPath, undoManager: undoManager)
             selectedPlaybookPath = playbook
+        }
+        foundTags = Set(best.cover.include + best.cover.skip)
+        let missing = foundTags.filter { !tags.contains($0) }
+        if !missing.isEmpty && !isLoadingTags {
+            tags = (tags + missing).sorted(by: InventoryContents.order)
         }
         changeSelections("Find Best Tags", undoManager: undoManager) {
             $0.tagSelection = Selection(included: best.cover.include, excluded: best.cover.skip)
         }
         return switched
+    }
+
+    /// Lets Edit > Undo put back the playbook Find Best Tags switched from. Registered in the
+    /// same event as the tag change, so one Undo reverses both.
+    private func registerPlaybookUndo(_ path: String?, undoManager: UndoManager?) {
+        guard let undoManager else { return }
+        undoManager.registerUndo(withTarget: self) { workspace in
+            MainActor.assumeIsolated {
+                // Registering the reverse from inside an undo makes it the redo.
+                workspace.registerPlaybookUndo(workspace.selectedPlaybookPath, undoManager: undoManager)
+                workspace.selectedPlaybookPath = path
+            }
+        }
     }
 
     // MARK: Undo

@@ -26,8 +26,6 @@ nonisolated struct BestTags: Sendable {
         var reasons: [String]
     }
 
-    var hasWork: Bool { !cover.include.isEmpty || !cover.untaggable.isEmpty }
-
     /// Works out what to run for the changes since `commit` (inclusive), or for uncommitted
     /// changes when `commit` is nil.
     @concurrent
@@ -38,6 +36,7 @@ nonisolated struct BestTags: Sendable {
         currentPlaybook: String?,
         inventory: [String],
         inventories: [[String]],
+        extraArguments: [String],
         tools: AnsibleTools
     ) async throws -> BestTags {
         let root = try await GitChanges.root(of: directory)
@@ -50,6 +49,7 @@ nonisolated struct BestTags: Sendable {
             playbooks: playbooks,
             inventory: inventory,
             inventories: inventories.flatMap { $0 },
+            extraArguments: extraArguments,
             changes: changes.map { (root + "/" + $0.path, $0.oldCopy) },
             tools: tools,
             scratch: scratch
@@ -88,25 +88,39 @@ nonisolated struct BestTags: Sendable {
         let inPlaybook = map.tasks.filter { $0.playbook == playbook }
         var requiredIDs = Set<Int>()
         var hostless = Set<String>()
+        var neverRun: [String] = []
         for task in required where task.playbook == playbook {
-            if hasHosts(task) {
+            if task.tags.contains("never") {
+                // A full provision doesn't run it, so the servers don't depend on it.
+                neverRun.append("“\(task.name)”")
+            } else if hasHosts(task) {
                 requiredIDs.insert(task.id)
             } else {
                 hostless.insert(playName(task))
             }
         }
+        if !neverRun.isEmpty {
+            notes.append("\(ChangeImpact.list(neverRun.sorted(), limit: 3)) \(neverRun.count == 1 ? "is" : "are") tagged never, so \(neverRun.count == 1 ? "it's" : "they're") left out. Run \(neverRun.count == 1 ? "it" : "them") by hand if the change needs it.")
+        }
         for play in hostless.sorted() {
             notes.append("“\(play)” has no hosts in this inventory, so its tasks are left out.")
         }
 
-        let cover = TagCover.solve(
-            tasks: inPlaybook.map { .init(id: $0.id, tags: Set($0.tags), weight: hasHosts($0) ? 1 : 0) },
-            required: requiredIDs
-        )
+        // A role reached twice in a play runs once, so its second copy costs nothing.
+        var seen = Set<String>()
+        let candidates: [TagCover.Candidate] = inPlaybook.map { task in
+            let first = seen.insert("\(task.play):\(task.file):\(task.line ?? 0)").inserted
+            return .init(id: task.id, tags: Set(task.tags), weight: hasHosts(task) && first ? 1 : 0)
+        }
+        let cover = TagCover.solve(tasks: candidates, required: requiredIDs)
         for id in cover.untaggable {
             if let task = byID[id] {
-                notes.append("“\(task.name)” has no tags, so it only runs when no tags are chosen.")
+                notes.append("No tag runs “\(task.name)”, so it's left out. Run it by hand.")
             }
+        }
+        let neverExtra = cover.extra.compactMap { byID[$0] }.filter { $0.tags.contains("never") }
+        if !neverExtra.isEmpty {
+            notes.append("These tags also run \(ChangeImpact.list(neverExtra.map { "“\($0.name)”" }, limit: 3)), which \(neverExtra.count == 1 ? "is" : "are") tagged never. Check \(neverExtra.count == 1 ? "it" : "them") before a live run.")
         }
         if !cover.isOptimal {
             notes.append("This playbook has too many tags to compare every combination, so these may not be the fewest.")
@@ -139,6 +153,7 @@ nonisolated enum TaskMapper {
         playbooks: [String],
         inventory: [String],
         inventories: [String],
+        extraArguments: [String],
         changes: [(path: String, old: URL?)],
         tools: AnsibleTools,
         scratch: URL
@@ -154,6 +169,8 @@ nonisolated enum TaskMapper {
             "directory": directory.path,
             "playbooks": playbooks,
             "inventory": inventory,
+            // Without the flags that prompt, since nothing can answer.
+            "extra": extraArguments.filter { !AnsibleCommand.promptFlags.contains($0) },
             "inventories": inventories.map { directory.appending(path: $0).path },
             "changedFiles": changes.map { ["path": $0.path, "old": $0.old?.path as Any] },
         ]

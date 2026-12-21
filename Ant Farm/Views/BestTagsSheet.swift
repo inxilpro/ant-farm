@@ -30,6 +30,7 @@ struct BestTagsSheet: View {
     @State private var hasUncommitted = false
     @State private var commits: [GitCommit] = []
     @State private var choice: Choice?
+    @State private var work: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -56,6 +57,8 @@ struct BestTagsSheet: View {
         .padding(20)
         .frame(width: 560, height: 520)
         .task { await load() }
+        // Closing the sheet stops the search, so its answer can't change the tags later.
+        .onDisappear { work?.cancel() }
     }
 
     // MARK: Choosing
@@ -175,7 +178,7 @@ struct BestTagsSheet: View {
         phase = .finding
         let commit: String? = if case .commit(let hash) = choice { hash } else { nil }
         let workspace = workspace
-        Task {
+        work = Task {
             do {
                 let best = try await BestTags.find(
                     since: commit,
@@ -184,11 +187,14 @@ struct BestTagsSheet: View {
                     currentPlaybook: workspace.selectedPlaybookPath,
                     inventory: workspace.selectedInventory?.paths ?? [],
                     inventories: workspace.inventories.map(\.paths),
+                    extraArguments: workspace.extraArgumentList,
                     tools: tools
                 )
+                guard !Task.isCancelled else { return }
                 let switched = workspace.apply(best, undoManager: undoManager)
                 phase = .found(best, switchedPlaybook: switched)
             } catch {
+                guard !Task.isCancelled else { return }
                 phase = .failed(error.localizedDescription)
             }
         }
