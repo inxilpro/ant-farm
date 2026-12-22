@@ -1059,6 +1059,15 @@ class Mapper:
             for candidate in vars_file if isinstance(vars_file, list) else [vars_file]:
                 self.add_vars_files(play, candidate, hosts)
         play_tags = sorted(str(t) for t in (play.tags or []))
+        # Whether the play gathers facts itself, which it does whatever tags a run picks. A
+        # templated value counts as no.
+        from ansible import constants as C
+        from ansible.module_utils.parsing.convert_bool import boolean
+        gather = play.gather_facts
+        if gather is None:
+            gather = C.DEFAULT_GATHERING != "explicit"
+        elif isinstance(gather, str):
+            gather = "{{" not in gather and boolean(gather, strict=False)
         entry["plays"].append({
             "index": index,
             "name": play.get_name(),
@@ -1067,6 +1076,7 @@ class Mapper:
             "header": header,
             "variables": variables,
             "dynamicHosts": dynamic,
+            "gathersFacts": bool(gather),
             "tagsRange": item.key_range("tags") if file and line and item else None,
         })
         context = PlayContext(playbook, index, play, play_tags, hosts)

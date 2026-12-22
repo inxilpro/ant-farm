@@ -33,6 +33,8 @@ nonisolated struct TaskMap: Decodable, Sendable {
         var reads: [String]?
         /// Its hosts are a group `group_by` or `add_host` makes at run time.
         var dynamicHosts: Bool?
+        /// It gathers facts at its start, which it does whatever tags a run picks.
+        var gathersFacts: Bool?
     }
 
     /// Lines in one file where a change changes a task. Changes only within `inert`

@@ -389,9 +389,17 @@ nonisolated struct ChangeImpact: Sendable {
         while let id = support.popLast() {
             guard let task = byID[id] else { continue }
             let earlier = tasks.filter { $0.playbook == task.playbook && $0.id < task.id && sharesHosts($0, task) }
+            let gathers = map.play(task.playbook, task.play)?.gathersFacts == true
             for read in Set(task.reads) {
                 let names = uses(read)
-                let setters = earlier.filter { setter in (setter.registers + setter.sets).contains { set in names.contains { provides(set, $0) } } }
+                // A play that gathers facts has them whatever tags run, so a setup task before
+                // it isn't needed for them, unless it refreshes local facts a task wrote.
+                let factsGathered = gathers && !names.contains("ansible_local")
+                func produced(_ setter: TaskMap.MappedTask) -> [String] {
+                    guard factsGathered, setter.sets.contains("ansible_*") else { return setter.registers + setter.sets }
+                    return setter.registers + setter.sets.filter { !["ansible_*", "ansible_facts"].contains($0) }
+                }
+                let setters = earlier.filter { setter in produced(setter).contains { set in names.contains { provides(set, $0) } } }
                 let samePlay = setters.filter { $0.play == task.play }
                 let nearest = samePlay.isEmpty ? setters.filter { $0.play == setters.map(\.play).max() } : samePlay
                 for setter in nearest where impact.required[setter.id] == nil {

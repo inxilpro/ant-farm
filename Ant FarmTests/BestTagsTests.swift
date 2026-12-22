@@ -253,6 +253,22 @@ struct ChangeImpactTests {
         #expect(impact.required[2]?.first?.contains("release_dir") == true)
     }
 
+    /// Task 3 reads a fact and task 2 is a setup task, as a role such as datadog has. A play
+    /// that gathers facts has them anyway, so task 2's tag needn't run.
+    @Test func needsNoSetupTaskWhenThePlayGathersFacts() {
+        var map = Self.map
+        map.tasks[2].registers = []
+        map.tasks[2].sets = ["ansible_facts", "ansible_*"]
+        map.tasks[3].reads = ["ansible_hostname"]
+        let change = FileChange(path: "roles/nginx/tasks/main.yml", kind: .modified, lines: [22], hasLineDetail: true)
+        #expect(Set(ChangeImpact.analyze(map, changes: [change], root: Self.root).required.keys) == [2, 3])
+        map.playbooks[0].plays[0].gathersFacts = true
+        #expect(Set(ChangeImpact.analyze(map, changes: [change], root: Self.root).required.keys) == [3])
+        // A setup task after a task that writes local facts refreshes them.
+        map.tasks[3].reads = ["ansible_local"]
+        #expect(Set(ChangeImpact.analyze(map, changes: [change], root: Self.root).required.keys) == [2, 3])
+    }
+
     @Test func matchesFilesWhoseNamesAreWorkedOutAtRunTime() {
         let impact = analyze([FileChange(path: "roles/nginx/templates/vhosts/web9.conf.j2", kind: .added)])
         #expect(Set(impact.required.keys) == [4])
