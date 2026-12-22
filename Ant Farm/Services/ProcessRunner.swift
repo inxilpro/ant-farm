@@ -24,6 +24,7 @@ nonisolated enum ProcessRunner {
         environment: [String: String]? = nil,
         timeout: TimeInterval? = nil
     ) async throws -> ProcessResult {
+        try Task.checkCancellation()
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
@@ -40,17 +41,18 @@ nonisolated enum ProcessRunner {
         // Cancelling the task stops the process, such as when Find Best Tags is cancelled.
         let box = ProcessBox(process)
         return try await withTaskCancellationHandler {
-            try await wait(for: box.process, stdout: stdout, stderr: stderr, timeout: timeout)
+            try await wait(for: box, stdout: stdout, stderr: stderr, timeout: timeout)
         } onCancel: {
-            if box.process.isRunning { box.process.terminate() }
+            box.cancel()
         }
     }
 
-    private static func wait(for process: Process, stdout: Pipe, stderr: Pipe, timeout: TimeInterval?) async throws -> ProcessResult {
-        try await withCheckedThrowingContinuation { continuation in
+    private static func wait(for box: ProcessBox, stdout: Pipe, stderr: Pipe, timeout: TimeInterval?) async throws -> ProcessResult {
+        let process = box.process
+        return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    try process.run()
+                    try box.start()
                 } catch {
                     continuation.resume(throwing: error)
                     return
@@ -88,7 +90,26 @@ private nonisolated final class DataBox: @unchecked Sendable {
     var data = Data()
 }
 
+/// The process, and whether its task was cancelled, so a cancel that comes before the
+/// process starts still stops it.
 private nonisolated final class ProcessBox: @unchecked Sendable {
     let process: Process
+    private let lock = NSLock()
+    private var cancelled = false
+
     init(_ process: Process) { self.process = process }
+
+    func start() throws {
+        try lock.withLock {
+            try process.run()
+            if cancelled { process.terminate() }
+        }
+    }
+
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if process.isRunning { process.terminate() }
+        }
+    }
 }

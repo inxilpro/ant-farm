@@ -110,6 +110,34 @@ struct TagCoverTests {
         #expect(cover.extra == [2])
     }
 
+    /// A never task that the only tag for a required task already runs doesn't rule out other tags.
+    @Test func ignoresNeverTasksARequiredTagRunsAnyway() {
+        let tasks = [
+            task(1, ["db"]),
+            task(2, ["web", "shared"]),
+            task(3, ["db", "shared", "never"]),
+            task(4, ["web"]),
+            task(5, ["web"]),
+        ]
+        // db is forced and runs task 3; shared then covers task 2 at no extra cost.
+        let cover = TagCover.solve(tasks: tasks, required: [1, 2], allowSkip: false)
+        #expect(cover.include == ["db", "shared"])
+        #expect(cover.extra == [3])
+    }
+
+    /// Tasks under an include that the skip tags leave out don't run, so they aren't extra.
+    @Test func leavesOutTasksUnderASkippedInclude() {
+        let tasks: [TagCover.Candidate] = [
+            .init(id: 1, tags: ["deploy"], weight: 1),
+            .init(id: 2, tags: ["deploy", "extras"], weight: 1),
+            .init(id: 3, tags: ["deploy", "extras-inner"], weight: 1, includedBy: 2),
+        ]
+        let cover = TagCover.solve(tasks: tasks, required: [1])
+        #expect(cover.include == ["deploy"])
+        #expect(cover.skip == ["extras"] || cover.skip == ["extras", "extras-inner"])
+        #expect(cover.extra.isEmpty)
+    }
+
     /// Tasks tagged always run whatever is chosen. They're listed as extra but never skipped,
     /// since `--skip-tags always` also turns off fact gathering.
     @Test func neverSkipsAlwaysTasks() {
@@ -237,6 +265,41 @@ struct ChangeImpactTests {
         ])
         #expect(impact.required.isEmpty)
         #expect(impact.files.allSatisfy { $0.outcome == .nothing })
+    }
+
+    /// A comment edit in a template changes what the task deploys, even though no task line changed.
+    @Test func countsCommentEditsInDeployedFiles() {
+        var map = Self.map
+        map.sameData = ["/repo/roles/nginx/templates/nginx/default.j2"]
+        let impact = ChangeImpact.analyze(map, changes: [FileChange(path: "roles/nginx/templates/nginx/default.j2", kind: .modified, lines: [1], hasLineDetail: true)], root: Self.root)
+        #expect(Set(impact.required.keys) == [1])
+        // In a task file it changes nothing.
+        map.sameData = ["/repo/roles/nginx/tasks/main.yml"]
+        let tasks = ChangeImpact.analyze(map, changes: [FileChange(path: "roles/nginx/tasks/main.yml", kind: .modified, lines: [10], hasLineDetail: true)], root: Self.root)
+        #expect(tasks.required.isEmpty)
+    }
+
+    /// Removing the task that registers release_dir changes what task 3 sees.
+    @Test func runsTasksThatReadWhatARemovedTaskSet() {
+        var map = Self.map
+        map.tasks.removeAll { $0.id == 2 }
+        map.wholeRemovals = ["/repo/roles/nginx/tasks/main.yml": [15]]
+        map.removedNames = ["/repo/roles/nginx/tasks/main.yml": ["release_dir"]]
+        var change = FileChange(path: "roles/nginx/tasks/main.yml", kind: .modified, removals: [15, 16], hasLineDetail: true)
+        change.removedHunks = [[15, 19, 15]]
+        #expect(Set(ChangeImpact.analyze(map, changes: [change], root: Self.root).required.keys) == [3])
+    }
+
+    /// With a play to run in full, tags would run only part of what's needed, so none are chosen.
+    @Test func choosesNoTagsWhenAWholePlayMustRun() {
+        let impact = analyze([
+            FileChange(path: "site.yml", kind: .modified, lines: [2], hasLineDetail: true),
+            FileChange(path: "roles/nginx/templates/nginx/default.j2", kind: .modified),
+        ])
+        #expect(impact.wholePlays == ["Web"])
+        let best = BestTags.choose(map: Self.map, impact: impact, currentPlaybook: "site.yml", changedFileCount: 2)
+        #expect(best.cover.include.isEmpty)
+        #expect(best.tasks.map(\.id) == [1])
     }
 
     @Test func leavesOutPlaysWithNoHosts() {

@@ -95,17 +95,19 @@ def main():
         except Exception as error:
             raise RuntimeError("Couldn't load %s: %s" % (path, first_line(error)))
     mapper.add_variable_definitions()
+    removals, removed_set = whole_removals(request.get("changedFiles", []), loader)
     result = {
         "playbooks": mapper.playbooks,
         "tasks": mapper.tasks,
         "handlers": mapper.handlers,
         "templates": mapper.templates,
         "variables": {name: sorted(refs) for name, refs in mapper.definitions.items()},
-        "variableFiles": {name: sorted(files) for name, files in mapper.variable_files.items()},
+        "variableFiles": mapper.resolved_variable_files(),
         "roles": sorted(mapper.role_paths),
         "changedVariables": mapper.diff_variable_files(request.get("changedFiles", [])),
         "sameData": same_data(request.get("changedFiles", [])),
-        "wholeRemovals": whole_removals(request.get("changedFiles", [])),
+        "wholeRemovals": removals,
+        "removedNames": removed_set,
         "warnings": warnings,
     }
     with open(OUTPUT, "w") as f:
@@ -212,6 +214,8 @@ def expression_source(node):
     if isinstance(node, (nodes.Add, nodes.Concat)):
         parts = node.nodes if isinstance(node, nodes.Concat) else [node.left, node.right]
         return "".join(expression_source(p) for p in parts)
+    if isinstance(node, nodes.Name):
+        return "{{ %s }}" % node.name
     return "{{ x }}"
 
 
@@ -228,16 +232,15 @@ def lookup_files(value):
             if name not in ("file", "template", "fileglob", "first_found", "unvault"):
                 continue
             for arg in args:
-                if isinstance(arg, (nodes.Const, nodes.Add, nodes.Concat)):
-                    # Only a leading ./ or ../, so .env keeps its dot.
-                    source = re.sub(r"^(\.\.?/)+", "", expression_source(arg))
-                    parts = re.split(r"(\{\{.*?\}\})", source)
-                    if not "".join(p for i, p in enumerate(parts) if i % 2 == 0).strip("/"):
+                if isinstance(arg, (nodes.Const, nodes.Add, nodes.Concat, nodes.Name)):
+                    expression = end_pattern(expression_source(arg), glob=name == "fileglob")
+                    if expression:
+                        found.add(expression)
+                    elif isinstance(arg, nodes.Name):
+                        # Such as lookup('file', cert_file): worked out from the variable's values later.
+                        found.add(VARIABLE_FILE + arg.name)
+                    else:
                         found.add(ANY_DATA_FILE)
-                        continue
-                    literal = (lambda p: fnmatch.translate(p)[4:-3].replace(".*", "[^/]*")) if name == "fileglob" else re.escape
-                    expression = "".join("[^/]*" if i % 2 else literal(p) for i, p in enumerate(parts))
-                    found.add("(^|/)" + expression + "$")
                 elif isinstance(arg, (nodes.List, nodes.Tuple)):
                     found |= lookup_files("{{ lookup('%s', %s) }}" % (name, ", ".join(
                         repr(i.value) for i in arg.items if isinstance(i, nodes.Const))))
@@ -246,9 +249,23 @@ def lookup_files(value):
     return found
 
 
-# A lookup whose name is all variables can read any file, but only data files: not task files,
-# docs, or other code.
-ANY_DATA_FILE = "(^|/)(files|templates)/"
+# Placeholders in lookup_files, replaced once every variable is known: a lookup whose name is
+# one variable reads the files that variable names, and one whose name is all variables can
+# read any file Ansible doesn't load as tasks, variables, or a playbook.
+VARIABLE_FILE = "\0variable:"
+ANY_DATA_FILE = "\0any"
+
+
+def end_pattern(source, glob=False):
+    """A regex for the end of the paths a file name with {{ }} parts could be, or None when
+    it has no literal part to match."""
+    # Only a leading ./ or ../, so .env keeps its dot.
+    source = re.sub(r"^(\.\.?/)+", "", source)
+    parts = re.split(r"(\{\{.*?\}\})", source)
+    if not "".join(p for i, p in enumerate(parts) if i % 2 == 0).strip("/"):
+        return None
+    literal = (lambda p: fnmatch.translate(p)[4:-3].replace(".*", "[^/]*")) if glob else re.escape
+    return "(^|/)" + "".join("[^/]*" if i % 2 else literal(p) for i, p in enumerate(parts)) + "$"
 
 
 def expression_references(value, bare=False):
@@ -378,23 +395,21 @@ def same_data(changed):
         if not old or not path.endswith((".yml", ".yaml")) or not os.path.exists(path):
             continue
         try:
-            if node_value(compose(path)) == node_value(compose(old)):
+            if node_value(compose(path), typed=True) == node_value(compose(old), typed=True):
                 same.append(os.path.realpath(path))
         except Exception:
             continue
     return same
 
 
-# Lists whose items are tasks or role entries.
-ITEM_LISTS = ("tasks", "pre_tasks", "post_tasks", "handlers", "block", "rescue", "always", "roles", "dependencies")
-
-
-def whole_removals(changed):
+def whole_removals(changed, loader):
     """For each file, where hunks removed only whole tasks or role entries (by their new-side
-    position). Removing a task changes nothing on servers that are up to date, so its
-    neighbors don't need to run."""
+    position), and the names those tasks registered or set. Removing a task changes nothing
+    on servers that are up to date, so its neighbors don't need to run, but the tasks that
+    read what it set do."""
     import yaml
     result = {}
+    names = {}
     for entry in changed:
         old = entry.get("old")
         if not old or not entry.get("removed"):
@@ -405,29 +420,116 @@ def whole_removals(changed):
                 lines = f.read().splitlines()
         except Exception:
             continue
-        items = []
+        items = []  # (start, end, node)
 
-        def walk(node, listed):
-            if isinstance(node, yaml.SequenceNode):
-                for child in node.value:
-                    if listed:
-                        items.append((child.start_mark.line + 1, end_line(child)))
-                    walk(child, False)
-            elif isinstance(node, yaml.MappingNode):
-                for key, value in node.value:
-                    walk(value, getattr(key, "value", None) in ITEM_LISTS)
+        def add_items(sequence, kind):
+            if isinstance(sequence, yaml.SequenceNode):
+                for child in sequence.value:
+                    items.append((child.start_mark.line + 1, end_line(child), child))
+                    walk(child, kind)
 
-        walk(root, isinstance(root, yaml.SequenceNode))
+        def walk(node, kind):
+            # Plays hold task lists and roles; tasks hold blocks; role entries hold neither.
+            if not isinstance(node, yaml.MappingNode) or kind == "role":
+                return
+            for key, value in node.value:
+                key = getattr(key, "value", None)
+                if kind == "play" and key in ("tasks", "pre_tasks", "post_tasks", "handlers"):
+                    add_items(value, "task")
+                elif kind == "play" and key == "roles":
+                    add_items(value, "role")
+                elif kind == "task" and key in BLOCK_KEYS:
+                    add_items(value, "task")
+
+        if isinstance(root, yaml.SequenceNode):
+            for child in root.value:
+                items.append((child.start_mark.line + 1, end_line(child), child))
+                is_play = isinstance(child, yaml.MappingNode) and any(
+                    getattr(k, "value", None) in ("hosts", "import_playbook", "ansible.builtin.import_playbook")
+                    for k, _ in child.value)
+                walk(child, "play" if is_play else "task")
+        elif isinstance(root, yaml.MappingNode):
+            for key, value in root.value:
+                if getattr(key, "value", None) == "dependencies":
+                    add_items(value, "role")
         positions = []
+        produced = set()
         for start, end, position in entry["removed"]:
-            inside = [(a, b) for a, b in items if start <= a and b <= end]
+            inside = [(a, b, node) for a, b, node in items if start <= a and b <= end]
             significant = [n for n in range(start, end + 1)
                            if n <= len(lines) and lines[n - 1].strip() and not lines[n - 1].strip().startswith("#")]
-            if significant and all(any(a <= n <= b for a, b in inside) for n in significant):
-                positions.append(position)
+            if not significant or not all(any(a <= n <= b for a, b, _ in inside) for n in significant):
+                continue
+            found = set()
+            for _, _, node in inside:
+                found_here = removed_names(node, entry["path"], loader)
+                if found_here is None:
+                    found = None
+                    break
+                found |= found_here
+            if found is None:
+                # What it set can't be worked out, so treat the lines around it as changed.
+                continue
+            positions.append(position)
+            produced |= found
         if positions:
-            result[os.path.realpath(entry["path"])] = positions
-    return result
+            path = os.path.realpath(entry["path"])
+            result[path] = positions
+            if produced:
+                names[path] = sorted(produced)
+    return result, names
+
+
+def removed_names(node, path, loader):
+    """Names a removed task registers or sets, or None when they can't be worked out."""
+    data = node_value(node)
+    if not isinstance(data, dict):
+        return set()
+    names = set()
+    register = data.get("register")
+    if isinstance(register, str):
+        names.add(register)
+    elif isinstance(register, dict):
+        names |= {str(n) for n in register}
+    for key, value in data.items():
+        module = key.split(".")[-1]
+        if module == "set_fact":
+            if isinstance(value, dict):
+                names |= {str(n) for n in value if n != "cacheable"}
+            elif isinstance(value, str):
+                names |= set(re.findall(r"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=", value)) - {"cacheable"}
+            else:
+                return None
+        elif module == "include_vars":
+            if isinstance(value, dict) and isinstance(value.get("name"), str):
+                names.add(value["name"])
+                continue
+            file = value.get("file") if isinstance(value, dict) else value
+            loaded = included_vars_names(file, path, loader)
+            if loaded is None:
+                return None
+            names |= loaded
+    return names
+
+
+def included_vars_names(file, path, loader):
+    """The names in a vars file a removed include_vars named, found the way Ansible looks:
+    beside the task file, in its role's vars, or in a vars folder beside it."""
+    if not isinstance(file, str) or not file or "{{" in file:
+        return None
+    folder = os.path.dirname(os.path.realpath(path))
+    candidates = [file] if os.path.isabs(file) else [
+        os.path.join(folder, file), os.path.join(folder, "vars", file),
+        os.path.join(os.path.dirname(folder), "vars", file), os.path.join(os.getcwd(), file),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            try:
+                data = loader.load_from_file(candidate)
+            except Exception:
+                return None
+            return {str(n) for n in data} if isinstance(data, dict) else set()
+    return None
 
 
 def role_entries(path, is_meta):
@@ -460,14 +562,15 @@ def role_entries(path, is_meta):
     return entries
 
 
-def node_value(node):
-    """A YAML node as plain data, with tagged values such as !vault as their text."""
+def node_value(node, typed=False):
+    """A YAML node as plain data, with tagged values such as !vault as their text. `typed`
+    keeps each scalar's type, so 644 and "644", or no and "no", differ."""
     import yaml
     if isinstance(node, yaml.MappingNode):
-        return {str(node_value(k)): node_value(v) for k, v in node.value}
+        return {str(node_value(k, typed)): node_value(v, typed) for k, v in node.value}
     if isinstance(node, yaml.SequenceNode):
-        return [node_value(v) for v in node.value]
-    return node.value
+        return [node_value(v, typed) for v in node.value]
+    return (node.tag, node.value) if typed else node.value
 
 
 def end_line(node):
@@ -547,13 +650,43 @@ class Mapper:
         self.var_files = set()
         self._vars_cache = {}
         self._including = []
+        self.values = {}
 
     def define(self, name, value):
         refs = self.definitions.setdefault(str(name), set())
         refs |= expression_references(value)
+        # Its values, for a lookup that reads the file a variable names. None is one that isn't a name.
+        self.values.setdefault(str(name), set()).add(str(value) if isinstance(value, str) else None)
         files = lookup_files(value)
         if files:
             self.variable_files.setdefault(str(name), set()).update(files)
+
+    def resolved_variable_files(self):
+        """variable_files with each placeholder from lookup_files replaced by regexes."""
+        loaded = set(self.var_files) | {os.path.realpath(p) for p in self.request["playbooks"]}
+        for record in self.tasks + self.handlers:
+            loaded |= {s["file"] for s in record["spans"]}
+        any_file = "^(?!(%s)$)(?!.*/(tasks|handlers|vars|defaults|meta|group_vars|host_vars)/)" % "|".join(
+            re.escape(p) for p in sorted(loaded))
+
+        def resolve(pattern, seen):
+            if not pattern.startswith(VARIABLE_FILE):
+                return {any_file} if pattern == ANY_DATA_FILE else {pattern}
+            name = pattern[len(VARIABLE_FILE):]
+            values = self.values.get(name)
+            if name in seen or not values or None in values:
+                return {any_file}
+            found = set()
+            for value in values:
+                whole = re.fullmatch(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}", value.strip())
+                if whole:
+                    found |= resolve(VARIABLE_FILE + whole.group(1), seen | {name})
+                else:
+                    found.add(end_pattern(value) or any_file)
+            return found
+
+        return {name: sorted(set().union(*(resolve(p, set()) for p in files)))
+                for name, files in self.variable_files.items()}
 
     # Plays
 
@@ -760,7 +893,14 @@ class Mapper:
             matched = self.matching_files(search, patterns, subs=("vars",))
             for file in matched:
                 self.var_files.add(file)
-                names |= set(raw_names(file))
+                try:
+                    data = self.loader.load_from_file(file)
+                except Exception:
+                    # Such as a vaulted file without the password: it may set anything.
+                    names.add("*")
+                    continue
+                if isinstance(data, dict):
+                    names |= {str(n) for n in data}
             if not matched:
                 # Nothing it could load is known, so it may set anything later tasks read.
                 names.add("*")
@@ -1054,9 +1194,11 @@ class Mapper:
         include a different file."""
         import ansible.constants as C
         if task.action in C._ACTION_INCLUDE_ROLE:
-            # A role that includes itself would never end.
-            key = ("role", str(getattr(task, "_role_name", None) or task.args.get("name")))
+            # A role that includes the same tasks of itself would never end; other tasks of it are fine.
+            key = ("role", str(getattr(task, "_role_name", None) or task.args.get("name")),
+                   str(getattr(task, "_from_files", {}).get("tasks") or task.args.get("tasks_from") or "main"))
             if key in self._including:
+                self.unexpanded(record, "it includes itself")
                 return
             try:
                 blocks, _ = task.get_block_list(play=context.play, variable_manager=self.variable_manager, loader=self.loader)

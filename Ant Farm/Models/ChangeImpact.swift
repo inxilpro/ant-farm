@@ -31,6 +31,8 @@ nonisolated struct ChangeImpact: Sendable {
     var required: [Int: [String]] = [:]
     var files: [FileReport] = []
     var notes: [String] = []
+    /// Plays whose settings changed, which must run in full; tags can't do that.
+    var wholePlays: [String] = []
 
     /// Special tags Ansible gives a meaning of its own.
     static let specialTags: Set<String> = ["always", "never", "all", "tagged", "untagged"]
@@ -53,12 +55,19 @@ nonisolated struct ChangeImpact: Sendable {
         // Plays a change affects as a whole, with why. Tags can't select a whole play.
         var wholePlays: [String: String] = [:]
 
+        // Reasons that say a task reads a vars file whose changed names are known. What such a
+        // task sets is traced by name, so the names it didn't change don't pass on.
+        var varFileReasons = Set<String>()
+
         for change in changes {
             let path = root + "/" + change.path
             let name = change.path
-            if map.sameData?.contains(path) == true {
-                impact.files.append(FileReport(path: name, outcome: .nothing, detail: "Only comments or layout changed"))
-                continue
+            // Only comments or layout changed: no task's lines did, but a task that deploys the
+            // file, or a lookup that reads it, still sees the change.
+            let sameData = map.sameData?.contains(path) == true
+            let removedNames = map.removedNames?[path] ?? []
+            for variable in removedNames {
+                changedNames[variable] = changedNames[variable] ?? name
             }
             // Lines removed with a whole task or role entry don't change the ones beside them.
             let whole = Set(map.wholeRemovals?[path] ?? [])
@@ -67,11 +76,14 @@ nonisolated struct ChangeImpact: Sendable {
             var hits: [Int: String] = [:]
             var detail: [String] = []
             var outcome = FileReport.Outcome.nothing
+            if !removedNames.isEmpty {
+                detail.append("Removes a task that set \(list(removedNames, limit: 6))")
+            }
             let wholeFile = !change.hasLineDetail
             let quiet = map.changedVariables.first { $0.file == path }?.quiet ?? []
             let loud: (Int) -> Bool = { line in !quiet.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] } }
             let changedLine: (TaskMap.Span) -> Int? = { span in
-                guard span.file == path else { return nil }
+                guard !sameData, span.file == path else { return nil }
                 if wholeFile { return span.ranges.first?.first }
                 return change.lines.sorted().first { loud($0) && span.covers($0) }
                     ?? removals.sorted().first { loud($0) && span.contains($0) }
@@ -98,7 +110,7 @@ nonisolated struct ChangeImpact: Sendable {
             // Play-level lines: hosts:, become:, and the play's vars:.
             for playbook in map.playbooks {
                 for play in playbook.plays {
-                    guard let header = play.header, header.file == path else { continue }
+                    guard !sameData, let header = play.header, header.file == path else { continue }
                     let lines = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 ? Array($0[0]...$0[1]) : [] }) : change.lines.union(removals)
                     var varHit = false
                     for (variable, range) in play.variables where range.count == 2 && lines.contains(where: { range[0] <= $0 && $0 <= range[1] }) {
@@ -122,6 +134,9 @@ nonisolated struct ChangeImpact: Sendable {
 
             // Templates and files a task deploys, directly or through a template that includes them.
             let includers = map.templates.filter { $0.value.files.contains(path) }.map(\.key)
+            if map.changedVariables.contains(where: { $0.file == path && !$0.unknown }) {
+                varFileReasons.insert("Uses \(name)")
+            }
             for task in tasks {
                 if task.files.contains(where: { $0 == path || ($0.hasSuffix("/") && path.hasPrefix($0)) }) {
                     hits[task.id] = "Uses \(name)"
@@ -188,7 +203,12 @@ nonisolated struct ChangeImpact: Sendable {
                     detail.append("Changes \(list(names.map { "“\($0)”" }, limit: 3))")
                 }
             } else if detail.isEmpty {
-                let (fallback, explanation, kind) = unmatched(path: path, name: name, change: change, map: map, root: root)
+                var (fallback, explanation, kind) = unmatched(path: path, name: name, change: change, map: map, root: root)
+                // Comments in a file an include may load as tasks change nothing; in a data file a
+                // task may deploy, they do.
+                if sameData && (fallback.isEmpty || kind == .warning) {
+                    (fallback, explanation, kind) = ([], "Only comments or layout changed", .nothing)
+                }
                 if !fallback.isEmpty {
                     add(fallback, explanation)
                     hits = Dictionary(uniqueKeysWithValues: fallback.map { ($0, explanation) })
@@ -241,6 +261,7 @@ nonisolated struct ChangeImpact: Sendable {
                 }
             }
         }
+        impact.wholePlays = wholePlays.keys.sorted()
         for (play, reason) in wholePlays.sorted(by: { $0.key < $1.key }) {
             impact.notes.append("Every task in the “\(play)” play is affected, since \(reason). Tags can't select a whole play, so run it in full: clear the tags and limit the run to its hosts.")
         }
@@ -261,7 +282,7 @@ nonisolated struct ChangeImpact: Sendable {
         }
         var queue = Array(direct.keys)
         while let id = queue.popLast() {
-            guard let task = byID[id] else { continue }
+            guard let task = byID[id], !(direct[id] ?? []).allSatisfy(varFileReasons.contains) else { continue }
             let produced = task.registers + task.sets
             guard !produced.isEmpty else { continue }
             for later in tasks where later.playbook == task.playbook && later.id > task.id && direct[later.id] == nil

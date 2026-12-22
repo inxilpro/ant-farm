@@ -109,7 +109,19 @@ nonisolated struct BestTags: Sendable {
         // Every copy of a role reached twice in a play counts: tags can select one copy and not
         // the other, so either may be the one that runs.
         let candidates: [TagCover.Candidate] = inPlaybook.map {
-            .init(id: $0.id, tags: Set($0.tags), weight: hasHosts($0) ? 1 : 0)
+            .init(id: $0.id, tags: Set($0.tags), weight: hasHosts($0) ? 1 : 0, includedBy: $0.includedBy)
+        }
+        let item: (TaskMap.MappedTask) -> Item = {
+            Item(id: $0.id, name: $0.name, play: playName($0), reasons: impact.required[$0.id] ?? [])
+        }
+        // A role's copies in one play are listed once.
+        let tasks = uniqueCopies(requiredIDs.sorted().compactMap { byID[$0] }).map(item)
+
+        // A play that must run in full can't be selected with tags, so the selection stays as
+        // it is and the notes say what to run.
+        guard impact.wholePlays.isEmpty else {
+            return BestTags(playbook: playbook, cover: TagCover(include: [], skip: [], extra: [], untaggable: []),
+                            impact: impact, tasks: tasks, extra: [], notes: notes, changedFileCount: changedFileCount)
         }
         let cover = TagCover.solve(tasks: candidates, required: requiredIDs)
         for id in cover.untaggable {
@@ -129,15 +141,11 @@ nonisolated struct BestTags: Sendable {
             notes.append("Some hosts may skip \(ChangeImpact.list(gated.map { "“\($0.name)”" }.sorted(), limit: 3)), since \(gated.count == 1 ? "it depends" : "they depend") on facts such as the OS version.")
         }
 
-        let item: (TaskMap.MappedTask) -> Item = {
-            Item(id: $0.id, name: $0.name, play: playName($0), reasons: impact.required[$0.id] ?? [])
-        }
         return BestTags(
             playbook: playbook,
             cover: cover,
             impact: impact,
-            tasks: requiredIDs.sorted().compactMap { byID[$0] }.map(item),
-            // A role's copies in one play are listed once.
+            tasks: tasks,
             extra: uniqueCopies(cover.extra.compactMap { byID[$0] }).map(item),
             notes: notes,
             changedFileCount: changedFileCount

@@ -34,6 +34,8 @@ nonisolated struct TagCover: Equatable, Sendable {
         var tags: Set<String>
         /// Tasks in plays with no hosts don't cost anything.
         var weight: Int
+        /// The include that loads it, which must run for it to.
+        var includedBy: Int? = nil
     }
 
     /// How many branches the search tries before settling for the best answer so far.
@@ -94,6 +96,10 @@ nonisolated struct TagCover: Equatable, Sendable {
             if !alwaysRuns(task) {
                 for tag in skippableTags(task) { skipRed[tag, default: emptyRed].insert(index) }
             }
+        }
+        // A never task that a tag every answer needs already runs, so other tags that run it cost nothing more.
+        for task in blueTasks where usable(task).count == 1 {
+            avoid.subtract(red[usable(task).first!] ?? emptyRed)
         }
 
         // Tags that select no required task can be skipped to drop the red tasks they select.
@@ -159,10 +165,16 @@ nonisolated struct TagCover: Equatable, Sendable {
             selectedRed.subtract(skipRed[tag]!)
         }
 
+        // A task under an include the skip tags leave out doesn't run either.
+        let byID = Dictionary(tasks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        func loaded(_ task: Candidate, depth: Int = 0) -> Bool {
+            guard let parent = task.includedBy.flatMap({ byID[$0] }), depth < 64 else { return true }
+            return runs(parent.tags, include: include, skip: skip) && loaded(parent, depth: depth + 1)
+        }
         return TagCover(
             include: include.sorted(),
             skip: skip.sorted(),
-            extra: selectedRed.indices.map { redTasks[$0].id }.sorted(),
+            extra: selectedRed.indices.map { redTasks[$0] }.filter { loaded($0) }.map(\.id).sorted(),
             untaggable: untaggable.sorted(),
             isOptimal: search.finished
         )

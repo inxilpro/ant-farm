@@ -56,7 +56,10 @@ struct BestTagsSheet: View {
         }
         .padding(20)
         .frame(width: 560, height: 520)
-        .task { await load() }
+        .task {
+            // SwiftUI runs this again when the sheet reappears, such as after a tab switch.
+            if case .loading = phase { await load() }
+        }
     }
 
     // MARK: Choosing
@@ -271,7 +274,8 @@ struct BestTagsResultView: View {
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 let needsChecking = best.impact.files.contains { $0.outcome == .warning }
-                Text(!best.tasks.isEmpty ? "No Tags Can Run These Tasks" : needsChecking ? "Tags Can't Cover These Changes" : "Nothing to Run")
+                let wholePlay = !best.impact.wholePlays.isEmpty
+                Text(wholePlay ? "Tags Can't Cover These Changes" : !best.tasks.isEmpty ? "No Tags Can Run These Tasks" : needsChecking ? "Tags Can't Cover These Changes" : "Nothing to Run")
                     .font(.headline)
                 Text(!best.tasks.isEmpty || needsChecking
                      ? "The selection is unchanged. Check the notes below."

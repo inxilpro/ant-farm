@@ -109,6 +109,8 @@ nonisolated struct TaskMap: Decodable, Sendable {
     var sameData: [String]?
     /// Where removal hunks took out only whole tasks or role entries, by file.
     var wholeRemovals: [String: [Int]]?
+    /// Names the removed tasks registered or set, by file, so the tasks that read them run.
+    var removedNames: [String: [String]]?
     var warnings: [String]
 
     func play(_ playbook: String, _ index: Int) -> Play? {
