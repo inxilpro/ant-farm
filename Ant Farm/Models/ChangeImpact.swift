@@ -464,8 +464,8 @@ nonisolated struct ChangeImpact: Sendable {
                 return (inRole.map(\.id), "Code the \(roleName) role runs, so all of its tasks", .tasks)
             }
             // A tasks file no task came from may be one an include couldn't work out.
-            if part == "tasks", inRole.contains(where: { $0.unexpanded == true }) {
-                return (inRole.map(\.id), "An include in \(roleName) may load it, so all of the role's tasks", .warning)
+            if part == "tasks", let include = inRole.first(where: { $0.unexpanded == true }) {
+                return (inRole.map(\.id), "An include in \(roleName) may load it, so all of the role's tasks. \(couldNotExpand(include))", .warning)
             }
             if ["templates", "files"].contains(part) || !["tasks", "handlers", "meta", "defaults", "vars"].contains(part) {
                 let unsure = inRole.filter { !$0.unresolved.isEmpty || $0.unexpanded == true }
@@ -477,14 +477,14 @@ nonisolated struct ChangeImpact: Sendable {
         }
         let components = name.split(separator: "/").map(String.init)
         let unexpanded = map.tasks.filter { $0.unexpanded == true && $0.roleDir == nil }
-        if !unexpanded.isEmpty, file.hasSuffix(".yml") || file.hasSuffix(".yaml") {
-            return (unexpanded.map(\.id), "An include may load it, so the includes Ant Farm couldn't work out", .warning)
+        if let include = unexpanded.first, file.hasSuffix(".yml") || file.hasSuffix(".yaml") {
+            return (unexpanded.map(\.id), "An include may load it, so the includes Ant Farm couldn't work out. \(couldNotExpand(include))", .warning)
         }
         if let index = components.firstIndex(of: "roles"), index + 1 < components.count {
             // An include_role whose name couldn't be worked out may use it.
             let includes = map.tasks.filter { $0.unexpanded == true && $0.action.hasSuffix("include_role") }
-            if !includes.isEmpty {
-                return (includes.map(\.id), "An include_role Ant Farm couldn't work out may use the \(components[index + 1]) role, so those includes", .warning)
+            if let include = includes.first {
+                return (includes.map(\.id), "An include_role Ant Farm couldn't work out may use the \(components[index + 1]) role, so those includes. \(couldNotExpand(include))", .warning)
             }
             return ([], "The \(components[index + 1]) role isn't used by these playbooks", .nothing)
         }
@@ -536,6 +536,12 @@ nonisolated struct ChangeImpact: Sendable {
     private mutating func noteHandler(_ handler: TaskMap.MappedTask) {
         let note = "The “\(handler.handlerName ?? handler.name)” handler changed. Handlers run only when a task that notifies them makes a change, so it takes effect the next time one does."
         if !notes.contains(note) { notes.append(note) }
+    }
+
+    /// Which include couldn't be worked out, and why.
+    private static func couldNotExpand(_ include: TaskMap.MappedTask) -> String {
+        let reason = include.unexpandedReason.map { ": \($0)" } ?? ""
+        return "Couldn't work out what “\(include.name)” includes\(reason)"
     }
 
     static func list(_ names: [String], limit: Int) -> String {

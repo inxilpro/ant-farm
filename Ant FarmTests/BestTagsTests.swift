@@ -331,6 +331,18 @@ struct ChangeImpactTests {
         #expect(Set(impact.required.keys) == [0, 1])
     }
 
+    /// An include that couldn't be worked out matters only for a changed task file it may load,
+    /// and that file's row says why.
+    @Test func explainsIncludesItCouldNotWorkOutOnTheFileTheyMayLoad() {
+        var map = Self.map
+        map.tasks[0].unexpanded = true
+        map.tasks[0].unexpandedReason = "'os_tasks' is undefined"
+        let impact = ChangeImpact.analyze(map, changes: [FileChange(path: "roles/nginx/tasks/other.yml", kind: .modified, lines: [1], hasLineDetail: true)], root: Self.root)
+        #expect(Set(impact.required.keys) == [0, 1, 2, 3, 4])
+        #expect(impact.files.first?.outcome == .warning)
+        #expect(impact.files.first?.detail.contains("'os_tasks' is undefined") == true)
+    }
+
     @Test func leavesOutPlaysWithNoHosts() {
         var map = Self.map
         map.tasks[1].play = 1

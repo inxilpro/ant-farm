@@ -1750,9 +1750,11 @@ class Mapper:
         return None
 
     def unexpanded(self, record, error):
+        """Marks an include whose files couldn't all be worked out. It matters only when a changed
+        file may be one of them, which ChangeImpact reports on that file, so it's no warning of
+        its own: roles such as Galaxy ones often have includes for other platforms that can't load."""
         record["unexpanded"] = True
-        warn("Couldn't work out everything “%s” (%s) includes: %s. Changed task files it may include need the whole role."
-             % (record["name"], record["file"], error if isinstance(error, str) else first_line(error)))
+        record["unexpandedReason"] = record.get("unexpandedReason") or (error if isinstance(error, str) else first_line(error))
 
     # Variable definitions
 

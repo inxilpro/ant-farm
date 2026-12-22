@@ -81,6 +81,8 @@ nonisolated struct TaskMap: Decodable, Sendable {
         var notify: [String]
         var factGated: Bool
         var unexpanded: Bool?
+        /// Why its included files couldn't all be worked out.
+        var unexpandedReason: String?
         var listen: [String]?
         var handlerName: String?
     }
