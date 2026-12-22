@@ -275,9 +275,12 @@ struct BestTagsResultView: View {
             VStack(alignment: .leading, spacing: 4) {
                 let needsChecking = best.impact.files.contains { $0.outcome == .warning }
                 let wholePlay = best.impact.wholePlays.contains { $0.playbook == best.playbook }
-                Text(wholePlay ? "Tags Can't Cover These Changes" : !best.tasks.isEmpty ? "No Tags Can Run These Tasks" : needsChecking ? "Tags Can't Cover These Changes" : "Nothing to Run")
+                // Tasks that need to run but were left out, such as ones tagged never or in a play
+                // with no hosts, are in the notes.
+                let leftOut = !best.impact.required.isEmpty
+                Text(wholePlay ? "Tags Can't Cover These Changes" : leftOut ? "No Tags Can Run These Tasks" : needsChecking ? "Tags Can't Cover These Changes" : "Nothing to Run")
                     .font(.headline)
-                Text(!best.tasks.isEmpty || needsChecking
+                Text(leftOut || needsChecking
                      ? "The selection is unchanged. Check the notes below."
                      : "None of the \(best.changedFileCount == 1 ? "changed file" : "\(best.changedFileCount) changed files") change what a task does, so the selection is unchanged.")
                     .foregroundStyle(.secondary)

@@ -380,6 +380,26 @@ struct GitChangesTests {
     }
 
     /// git ends a path that has a space with a tab on the ---/+++ lines.
+    /// git quotes paths with non-ASCII letters; a rewrite hunk's removed lines count too.
+    @Test func readsQuotedPathsAndRewrittenLines() {
+        let diff = """
+        diff --git "a/group_vars/web/caf\\303\\251.yml" "b/group_vars/web/caf\\303\\251.yml"
+        index 1111111..2222222 100644
+        --- "a/group_vars/web/caf\\303\\251.yml"
+        +++ "b/group_vars/web/caf\\303\\251.yml"
+        @@ -5,2 +5 @@
+        -      when: x
+        -      tags: [a]
+        +      tags: [a, b]
+        diff --git "a/files/logo caf\\303\\251.bin" "b/files/logo caf\\303\\251.bin"
+        index 1111111..2222222 100644
+        Binary files "a/files/logo caf\\303\\251.bin" and "b/files/logo caf\\303\\251.bin" differ
+        """
+        let changes = GitChanges.parseDiff(diff)
+        #expect(changes.map(\.path) == ["group_vars/web/café.yml", "files/logo café.bin"])
+        #expect(changes[0].removedHunks == [[5, 6, 5, 1]])
+    }
+
     @Test func dropsTheTabAfterPathsWithSpaces() {
         let diff = "diff --git a/my role/a.yml b/my role/a.yml\nindex 1..2 100644\n--- a/my role/a.yml\t\n+++ b/my role/a.yml\t\n@@ -1 +1 @@\n-x\n+y\n"
         #expect(GitChanges.parseDiff(diff).map(\.path) == ["my role/a.yml"])

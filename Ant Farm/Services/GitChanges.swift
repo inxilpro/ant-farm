@@ -60,6 +60,8 @@ nonisolated enum GitChanges {
 
     @concurrent
     static func recentCommits(in root: String, count: Int = 10) async throws -> [GitCommit] {
+        // A repository with no commits yet has nothing to list.
+        guard try await hasHead(in: URL(fileURLWithPath: root)) else { return [] }
         let output = try await run(
             ["log", "-n", "\(count)", "--format=%H%x1f%h%x1f%s%x1f%an%x1f%aI%x1e"],
             in: URL(fileURLWithPath: root)
@@ -98,8 +100,11 @@ nonisolated enum GitChanges {
                 base = try await run(["hash-object", "-t", "tree", "/dev/null"], in: directory)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
-        } else {
+        } else if try await hasHead(in: directory) {
             base = "HEAD"
+        } else {
+            base = try await run(["hash-object", "-t", "tree", "/dev/null"], in: directory)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         // Fixed prefixes, whatever diff.mnemonicPrefix or diff.noprefix say.
@@ -142,9 +147,13 @@ nonisolated enum GitChanges {
             if current.count == 0 {
                 // Only removed lines: they were between `start` and the line after it.
                 changes[index].removals.formUnion([max(current.start, 1), current.start + 1])
-                changes[index].removedHunks.append([current.oldStart, current.oldStart + current.oldCount - 1, current.start])
             } else {
                 changes[index].lines.formUnion(current.start..<(current.start + current.count))
+            }
+            // Removed lines count on their own: a hunk that removes a `when:` and rewrites the
+            // `tags:` beside it isn't only a tags change.
+            if current.oldCount > 0 {
+                changes[index].removedHunks.append([current.oldStart, current.oldStart + current.oldCount - 1, current.start, current.count])
             }
         }
 
@@ -154,10 +163,13 @@ nonisolated enum GitChanges {
                 // `diff --git a/path b/path`; the paths are the same without renames.
                 let rest = line.dropFirst("diff --git ".count)
                 var path = String(rest)
-                if let range = rest.range(of: " b/", options: .backwards) {
+                if rest.hasSuffix("\""), let range = rest.range(of: " \"b/", options: .backwards) {
+                    // `diff --git "a/caf\303\251" "b/caf\303\251"`: git quotes paths it escapes.
+                    path = String(unquote(String(rest[rest.index(after: range.lowerBound)...])).dropFirst(2))
+                } else if let range = rest.range(of: " b/", options: .backwards) {
                     path = String(rest[range.upperBound...])
                 }
-                changes.append(FileChange(path: unquote(path), kind: .modified))
+                changes.append(FileChange(path: path, kind: .modified))
                 inHeader = true
                 continue
             }
@@ -170,14 +182,14 @@ nonisolated enum GitChanges {
                     changes[index].kind = .deleted
                 } else if line.hasPrefix("+++ ") {
                     // git ends a path that has a space in it with a tab.
-                    let target = line.dropFirst(4).trimmingSuffix("\t")
+                    let target = unquote(String(line.dropFirst(4).trimmingSuffix("\t")))
                     if target != "/dev/null" {
-                        changes[index].path = unquote(String(target.hasPrefix("b/") ? target.dropFirst(2) : target))
+                        changes[index].path = target.hasPrefix("b/") ? String(target.dropFirst(2)) : target
                     }
                 } else if line.hasPrefix("--- ") {
-                    let source = line.dropFirst(4).trimmingSuffix("\t")
+                    let source = unquote(String(line.dropFirst(4).trimmingSuffix("\t")))
                     if source != "/dev/null", changes[index].kind == .deleted {
-                        changes[index].path = unquote(String(source.hasPrefix("a/") ? source.dropFirst(2) : source))
+                        changes[index].path = source.hasPrefix("a/") ? String(source.dropFirst(2)) : source
                     }
                 }
             }
@@ -217,6 +229,11 @@ nonisolated enum GitChanges {
             }
         }
         return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func hasHead(in directory: URL) async throws -> Bool {
+        let result = try await ProcessRunner.run(git, arguments: ["rev-parse", "--verify", "-q", "HEAD"], in: directory)
+        return result.status == 0
     }
 
     private static func run(_ arguments: [String], in directory: URL) async throws -> String {

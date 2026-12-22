@@ -83,13 +83,15 @@ nonisolated struct ChangeImpact: Sendable {
             let places = map.removalPlaces?[path] ?? [:]
             var removals = change.removedHunks.isEmpty ? change.removals : []
             var placed = Set<Int>()
-            for hunk in change.removedHunks where hunk.count == 3 && !whole.contains(hunk[2]) {
+            for hunk in change.removedHunks where hunk.count >= 3 && !whole.contains(hunk[2]) {
                 if let lines = places[String(hunk[2])] {
                     for place in lines where place.count == 2 {
                         if place[1] == 1 { removals.insert(place[0]) } else { placed.insert(place[0]) }
                     }
                 } else {
-                    removals.formUnion([max(hunk[2], 1), hunk[2] + 1])
+                    // The lines on either side: after `start` for a removal, around the new lines for a rewrite.
+                    let added = hunk.count > 3 ? hunk[3] : 0
+                    removals.formUnion(added == 0 ? [max(hunk[2], 1), hunk[2] + 1] : [max(hunk[2] - 1, 1), hunk[2] + added])
                 }
             }
             let edited = change.lines.union(placed)
@@ -159,12 +161,27 @@ nonisolated struct ChangeImpact: Sendable {
                     if !detail.contains("Changes an imported playbook") { detail.append("Changes an imported playbook") }
                 }
             }
+            // A removed end_play or end_host lets every task after it in its play run.
+            for gate in places["gates"] ?? [] where gate.count == 2 {
+                for first in tasks where first.file == path && (first.line ?? 0) > gate[0] {
+                    for task in tasks where task.playbook == first.playbook && task.play == first.play && task.id >= first.id {
+                        hits[task.id] = hits[task.id] ?? "An end_play or end_host before it was removed at line \(gate[0])"
+                    }
+                }
+            }
             if !hits.isEmpty {
                 for (id, reason) in hits { add([id], reason) }
             }
 
             // Templates and files a task deploys, directly or through a template that includes them.
-            let includers = map.templates.filter { $0.value.files.contains(path) }.map(\.key)
+            // Templates that include the file, however deep: a.j2 includes b.j2 includes c.j2.
+            var includers: [String] = []
+            var frontier: Set<String> = [path]
+            while !frontier.isEmpty {
+                let next = map.templates.filter { !includers.contains($0.key) && $0.value.files.contains(where: frontier.contains) }.map(\.key)
+                includers += next
+                frontier = Set(next)
+            }
             if map.changedVariables.contains(where: { $0.file == path && !$0.unknown }) {
                 varFileReasons.insert("Uses \(name)")
             }
@@ -312,6 +329,19 @@ nonisolated struct ChangeImpact: Sendable {
         // Results a changed task registers or sets change the tasks after it that use them,
         // in later plays too, since they stay with the host.
         let byID = Dictionary(uniqueKeysWithValues: tasks.map { ($0.id, $0) })
+        // A name and everything its definition reads, such as release_dir defined from a
+        // registered build.stdout.
+        var usesCache: [String: Set<String>] = [:]
+        func uses(_ name: String) -> Set<String> {
+            if let cached = usesCache[name] { return cached }
+            var found: Set<String> = [name]
+            var queue = [name]
+            while let next = queue.popLast() {
+                for read in map.variables[next] ?? [] where found.insert(read).inserted { queue.append(read) }
+            }
+            usesCache[name] = found
+            return found
+        }
         // What a task registers or sets stays with its hosts, so it reaches a later play only
         // when that play runs on some of the same hosts.
         let sharesHosts: (TaskMap.MappedTask, TaskMap.MappedTask) -> Bool = { a, b in
@@ -327,7 +357,7 @@ nonisolated struct ChangeImpact: Sendable {
                 && sharesHosts(task, later) {
                 // Exact names only: a facts task or an include_vars that changed passes on what
                 // it sets, and what a vars file changed is already traced by name.
-                if let name = later.reads.first(where: produced.contains) {
+                if let name = later.reads.first(where: { !uses($0).isDisjoint(with: produced) }) {
                     add([later.id], "Uses \(name) from “\(task.name)”, which changed")
                     queue.append(later.id)
                 }
@@ -342,7 +372,8 @@ nonisolated struct ChangeImpact: Sendable {
             guard let task = byID[id] else { continue }
             let earlier = tasks.filter { $0.playbook == task.playbook && $0.id < task.id && sharesHosts($0, task) }
             for read in Set(task.reads) {
-                let setters = earlier.filter { setter in (setter.registers + setter.sets).contains { provides($0, read) } }
+                let names = uses(read)
+                let setters = earlier.filter { setter in (setter.registers + setter.sets).contains { set in names.contains { provides(set, $0) } } }
                 let samePlay = setters.filter { $0.play == task.play }
                 let nearest = samePlay.isEmpty ? setters.filter { $0.play == setters.map(\.play).max() } : samePlay
                 for setter in nearest where impact.required[setter.id] == nil {
@@ -424,6 +455,19 @@ nonisolated struct ChangeImpact: Sendable {
         }
         if file == "ansible.cfg" {
             return ([], "Ansible's settings changed. Check whether that changes what tasks do.", .warning)
+        }
+        // A module in a collection in the repository runs as the tasks whose action names it.
+        if let index = components.firstIndex(of: "ansible_collections"), index + 4 < components.count,
+           components[index + 3] == "plugins" {
+            let namespace = components[index + 1], collection = components[index + 2]
+            let module = ((file as NSString).deletingPathExtension as NSString).lastPathComponent
+            if components[index + 4] == "modules" || components[index + 4] == "action" {
+                let users = map.tasks.filter { $0.action == "\(namespace).\(collection).\(module)" || $0.action == module }
+                if !users.isEmpty {
+                    return (users.map(\.id), "The \(namespace).\(collection).\(module) module changed, so the tasks that run it", .tasks)
+                }
+            }
+            return ([], "Code in the \(namespace).\(collection) collection. Check which tasks use it.", .warning)
         }
         if components.contains(where: { ["library", "module_utils"].contains($0) || $0.hasSuffix("_plugins") }) {
             // A module in library/ runs as the tasks whose action is its name.
