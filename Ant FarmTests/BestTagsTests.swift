@@ -323,6 +323,14 @@ struct ChangeImpactTests {
         #expect(best.cover.include == ["nginx-sites"])
     }
 
+    /// Tags apply to an end_host before a task, so it must run too, or the task runs on hosts a full run stops.
+    @Test func runsTheEndHostBeforeARequiredTask() {
+        var map = Self.map
+        map.tasks[1].gatedBy = [0]
+        let impact = ChangeImpact.analyze(map, changes: [FileChange(path: "roles/nginx/templates/nginx/default.j2", kind: .modified)], root: Self.root)
+        #expect(Set(impact.required.keys) == [0, 1])
+    }
+
     @Test func leavesOutPlaysWithNoHosts() {
         var map = Self.map
         map.tasks[1].play = 1

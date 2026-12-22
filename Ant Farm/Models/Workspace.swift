@@ -58,12 +58,9 @@ final class Workspace {
     /// Tags Find Best Tags chose that `--list-tags` may not show, such as ones only on
     /// tasks a dynamic include loads.
     /// Tags Find Best Tags chose for each playbook that `--list-tags` may not print, such as
-    /// ones only in dynamically included files. Kept per playbook, so Undo and Redo of a
-    /// playbook switch find them again.
+    /// ones only in dynamically included files. Kept per playbook and saved with the
+    /// selections, so a relaunch, or Undo and Redo of a playbook switch, find them again.
     @ObservationIgnored private var foundTags: [String: Set<String>] = [:]
-    /// The playbook whose tags were last loaded. Until the first load, the selection is the
-    /// one saved with this folder, which may hold tags only Find Best Tags found.
-    @ObservationIgnored private var tagsLoadedFor: String?
 
     // Plan
     private(set) var plan: RunPlan?
@@ -169,12 +166,9 @@ final class Workspace {
             let loaded = try await Discovery.tags(for: playbook, inventory: selectedInventory, in: directory, tools: tools)
             guard playbook.path == selectedPlaybookPath else { return }
             // --list-tags doesn't print Ansible's special tags, such as untagged, or tags only in
-            // dynamically included files, which Find Best Tags may have chosen. They stay
-            // selected while the playbook stays the same.
+            // dynamically included files, which Find Best Tags may have chosen, so those stay.
             let selected = tagSelection.included + tagSelection.excluded
-            let samePlaybook = tagsLoadedFor == nil || tagsLoadedFor == playbook.path
-            let kept = selected.filter { samePlaybook || ChangeImpact.specialTags.contains($0) }
-            tagsLoadedFor = playbook.path
+            let kept = selected.filter { ChangeImpact.specialTags.contains($0) }
             tags = Array(Set(loaded + (foundTags[playbook.path] ?? []) + kept)).sorted(by: InventoryContents.order)
             tagSelection.keep(only: Set(tags))
         } catch {
@@ -381,7 +375,7 @@ final class Workspace {
             selectedPlaybookPath = playbook
         }
         let found = Set(best.cover.include + best.cover.skip)
-        foundTags[playbook, default: []].formUnion(found)
+        foundTags[playbook] = found
         let missing = found.filter { !tags.contains($0) }
         if !missing.isEmpty && !isLoadingTags {
             tags = (tags + missing).sorted(by: InventoryContents.order)
@@ -451,6 +445,7 @@ final class Workspace {
         selectedPlaybookPath = playbooks.first { $0.path == saved.playbook }?.path ?? playbooks.first?.path
         limit = saved.limit
         tagSelection = saved.tags
+        foundTags = (saved.foundTags ?? [:]).mapValues(Set.init)
         extraArguments = saved.extraArguments
         forks = saved.forks
     }
@@ -463,7 +458,8 @@ final class Workspace {
             limit: limit,
             tags: tagSelection,
             extraArguments: extraArguments,
-            forks: forks
+            forks: forks,
+            foundTags: foundTags.isEmpty ? nil : foundTags.mapValues { $0.sorted() }
         )
         if let data = try? JSONEncoder().encode(saved) {
             AppDefaults.store.set(data, forKey: defaultsKey)

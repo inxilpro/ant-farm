@@ -109,7 +109,8 @@ nonisolated enum GitChanges {
 
         // Fixed prefixes, whatever diff.mnemonicPrefix or diff.noprefix say.
         let diff = try await run([
-            "diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv",
+            // A submodule shows as one changed path, whatever diff.submodule or ignore settings say.
+            "diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--ignore-submodules=none",
             "--src-prefix=a/", "--dst-prefix=b/", "-U0", base, "--",
         ], in: directory)
         var changes = parseDiff(diff)

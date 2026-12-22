@@ -375,7 +375,9 @@ class Item:
         self.keys = {}
         for key, value in node.value:
             if isinstance(key, yaml.ScalarNode):
-                self.keys[key.value] = (key.start_mark.line + 1, end_line(value), value)
+                # An alias value is written earlier; the key ends on its own line.
+                last = end_line(value) if value.start_mark.line >= key.start_mark.line else key.start_mark.line + 1
+                self.keys[key.value] = (key.start_mark.line + 1, last, value)
         # Lines elsewhere that a YAML alias (*name, or <<: *name) brings into this mapping.
         self.extra = []
         seen = set()
@@ -431,6 +433,31 @@ def compose(path):
     import yaml
     with open(path, encoding="utf-8") as f:
         return yaml.compose(f, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+
+
+def text_lines(root):
+    """Lines after the first of every scalar that spans lines: there a # or a blank line is data."""
+    import yaml
+    found, seen = set(), set()
+
+    def walk(node):
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        if isinstance(node, yaml.ScalarNode):
+            if node.end_mark.line > node.start_mark.line:
+                found.update(range(node.start_mark.line + 2, end_line(node) + 1))
+        elif isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                walk(key)
+                walk(value)
+        elif isinstance(node, yaml.SequenceNode):
+            for value in node.value:
+                walk(value)
+
+    if root is not None:
+        walk(root)
+    return found
 
 
 def same_data(changed):
@@ -500,10 +527,11 @@ def whole_removals(changed, loader):
                     add_items(value, "role")
         positions = []
         produced = set()
+        in_text = text_lines(root)
         for start, end, position, *rest in entry["removed"]:
             inside = [(a, b, node) for a, b, node in items if start <= a and b <= end]
             significant = [n for n in range(start, end + 1)
-                           if n <= len(lines) and lines[n - 1].strip() and not lines[n - 1].strip().startswith("#")]
+                           if n <= len(lines) and (n in in_text or lines[n - 1].strip() and not lines[n - 1].strip().startswith("#"))]
             if not significant or not all(any(a <= n <= b for a, b, _ in inside) for n in significant):
                 continue
             found = set()
@@ -585,6 +613,13 @@ def removal_places(changed, whole):
             return line + shift
 
         items = sorted(positions.items.values(), key=lambda i: i.start)
+        new_items = sorted(Positions.of(os.path.realpath(entry["path"])).items.values(), key=lambda i: i.start)
+
+        def new_item_start(line):
+            inside = [i.start for i in new_items if line is not None and i.start <= line <= i.end]
+            return inside[-1] if inside else None
+
+        in_text = text_lines(positions.root)
         skipped = set(whole.get(os.path.realpath(entry["path"]), []))
         places = {}
         for start, end, position, *rest in entry["removed"]:
@@ -593,7 +628,16 @@ def removal_places(changed, whole):
             found = []
             for line in range(start, end + 1):
                 text = lines[line - 1].strip() if line <= len(lines) else ""
-                if not text or text.startswith("#"):
+                # An item whose first line this hunk took: when its remaining lines are now under
+                # an item that starts somewhere else, they count wherever they are.
+                for lost in (i for i in items if i.start == line):
+                    kept = [n for n in range(lost.start, lost.end + 1)
+                            if not any(c and s <= n < s + c for s, c, _, _ in hunks)]
+                    if kept and new_item_start(new_line(kept[0])) != new_line(lost.start):
+                        for n in kept:
+                            if [new_line(n), 1] not in found:
+                                found.append([new_line(n), 1])
+                if (not text or text.startswith("#")) and line not in in_text:
                     continue
                 inside = [i for i in items if i.start <= line <= i.end]
                 item = inside[-1] if inside else None
@@ -612,6 +656,8 @@ def removal_places(changed, whole):
                 is_play = "hosts" in item.keys or any(k.split(".")[-1] == "import_playbook" for k in item.keys)
                 if key == "tags" and is_play and new_line(item.keys[key][0]) is not None:
                     # A play's or import's tags: never_inert gives its tasks the new tags line.
+                    if [new_line(item.keys[key][0]), 0] not in found:
+                        found.append([new_line(item.keys[key][0]), 0])
                     continue
                 if key is not None and new_line(item.keys[key][0]) is not None and item.keys[key][0] not in range(start, end + 1):
                     place = [new_line(item.keys[key][0]), 0]
@@ -818,9 +864,14 @@ def end_line(node):
     starts, so its end is the end of its last child."""
     import yaml
     if isinstance(node, yaml.MappingNode) and node.value and node.flow_style is not True:
-        return end_line(node.value[-1][1])
+        key, value = node.value[-1]
+        # A value that's an alias (*name) is the anchored node, written earlier: the mapping
+        # ends on the key's line.
+        if value.start_mark.line < key.start_mark.line:
+            return key.start_mark.line + 1
+        return end_line(value)
     if isinstance(node, yaml.SequenceNode) and node.value and node.flow_style is not True:
-        return end_line(node.value[-1])
+        return max(end_line(node.value[-1]), node.start_mark.line + 1)
     mark = node.end_mark
     return mark.line if mark.column == 0 and mark.line > node.start_mark.line else mark.line + 1
 
@@ -838,7 +889,8 @@ def subtract(span, holes):
 
 
 BLOCK_KEYS = ("block", "rescue", "always")
-END_METAS = ("end_play", "end_host", "end_batch")
+END_METAS = ("end_play", "end_host", "end_batch", "end_role")
+# end_role ends only its role, but the gate covers the rest of the play, which is safe.
 # Keys whose lists hold tasks, plays' children, or role entries; None is a file's top level.
 TASK_LISTS = (None, "tasks", "pre_tasks", "post_tasks", "handlers", "block", "rescue", "always", "roles", "dependencies")
 PLAY_CHILDREN = ("tasks", "pre_tasks", "post_tasks", "handlers", "roles")
@@ -895,6 +947,7 @@ class Mapper:
         self._including = []
         self.values = {}
         self.grouped_hosts = set()
+        self.vars_file_names = {}
         self._ids = -1
         self.play_files = set()
         self.template_lookups = {}
@@ -1073,17 +1126,12 @@ class Mapper:
 
     def add_task(self, task, context, handler, included_by):
         import ansible.constants as C
-        if task.action in C._ACTION_META:
-            # end_play and end_host decide whether every later task in the play runs: what their
-            # conditions read, and their lines, count for those tasks.
-            if str((task.args or {}).get("_raw_params", "")).strip() in END_METAS:
-                if task.when:
-                    context.gate |= expression_references(task.when, bare=True)
-                file, line = position(task)
-                if file:
-                    self._entry_reads = set()
-                    context.gate_spans += self.spans(task, file, line, context, handler)
-                    context.gate |= self._entry_reads
+        # end_play and end_host decide whether every later task in the play runs, so they're
+        # mapped as tasks: what their conditions read, and their lines, count for the tasks after
+        # them, and those tasks need them to run, since tags apply to them.
+        is_gate = task.action in C._ACTION_META and not handler \
+            and str((task.args or {}).get("_raw_params", "")).strip() in END_METAS
+        if task.action in C._ACTION_META and not is_gate:
             return
         module = task.action.split(".")[-1]
         if module in ("group_by", "add_host"):
@@ -1096,7 +1144,8 @@ class Mapper:
 
         self._entry_reads = set()
         self._ids += 1
-        spans = self.spans(task, file, line, context, handler) + ([] if handler else list(context.gate_spans))
+        own = self.spans(task, file, line, context, handler)
+        spans = own + ([] if handler else list(context.gate_spans))
         record = {
             "id": self._ids,
             "playbook": context.playbook,
@@ -1117,6 +1166,7 @@ class Mapper:
             "patterns": [],
             "unresolved": [],
             "includedBy": included_by,
+            "gatedBy": [] if handler else list(context.gate_ids),
             "notify": [str(n) for n in (task.notify or [])] if not handler else [],
         }
 
@@ -1169,6 +1219,11 @@ class Mapper:
             self.handlers.append(record)
             return
         self.tasks.append(record)
+        if is_gate:
+            context.gate_ids.append(record["id"])
+            context.gate_spans += own
+            context.gate |= set(record["reads"])
+            return
 
         if task.action in tuple(C._ACTION_INCLUDE_TASKS) + tuple(C._ACTION_INCLUDE_ROLE) + tuple(getattr(C, "_ACTION_INCLUDE", ())):
             self.expand_include(task, context, record)
@@ -1179,6 +1234,8 @@ class Mapper:
         raw = args.get("file") or args.get("_raw_params") or args.get("dir")
         if not isinstance(raw, str) or not raw:
             return ["*"]
+        # With name:, everything it loads is under that one name.
+        under = args.get("name") if isinstance(args.get("name"), str) else None
         names = set()
         unknown = False
         search = task.get_search_path()
@@ -1224,6 +1281,12 @@ class Mapper:
             if not matched:
                 # Nothing it could load is known, so it may set anything later tasks read.
                 names.add("*")
+        if under:
+            # What changes in its files changes that name; see diff_vars.
+            for file in record["files"]:
+                self.vars_file_names.setdefault(file, set()).add(under)
+            self.define(under, {})
+            return [under]
         return sorted(names)
 
     def parent_reads(self, task):
@@ -1328,8 +1391,17 @@ class Mapper:
                 if isinstance(value, str) and value:
                     sources.append(value.split()[0] if key in ("_raw_params", "cmd") else value)
                     break
+        # Lookups anywhere in the task, such as in loop: or environment:, and in the blocks and
+        # includes around it, such as a block's vars:.
+        sources_ds = [args, task._ds if isinstance(task._ds, dict) else {}]
+        parent = task._parent
+        while parent is not None:
+            ds = getattr(parent, "_ds", None)
+            if isinstance(ds, dict):
+                sources_ds.append({k: v for k, v in ds.items() if k not in BLOCK_KEYS})
+            parent = getattr(parent, "_parent", None)
         lookups = []
-        for text in strings(args):
+        for text in set(strings(sources_ds)):
             if "lookup(" in text or "query(" in text or "q(" in text:
                 _, found = template_references(text)
                 lookups += found
@@ -1783,11 +1855,34 @@ class Mapper:
                 continue
             changed = changed_names(old_vars, new_vars)
             names |= changed
+            if re.search(r"\bnever\b", str(was.get("tags"))) and not re.search(r"\bnever\b", str(new.get("tags"))):
+                # A full run now runs the role, so the entry's lines count for all of its tasks.
+                continue
             if changed or new != was:
                 quiet.append([node.start_mark.line + 1, end_line(node)])
         if not quiet:
             return None
         return {"file": path, "names": sorted(names), "unknown": False, "quiet": quiet}
+
+    def group_vars_names(self, group):
+        """Names a group's group_vars files define, beside the inventories and playbooks."""
+        roots = {os.path.realpath(".")} | {os.path.dirname(os.path.realpath(p)) for p in self.request["playbooks"]}
+        for path in self.request.get("inventory", []):
+            roots.add(os.path.realpath(path if os.path.isdir(path) else os.path.dirname(path) or "."))
+        names = set()
+        for root in roots:
+            base = os.path.join(root, "group_vars", group)
+            files = walk_files(base) if os.path.isdir(base) else set()
+            files |= {base + ext for ext in ("", ".yml", ".yaml", ".json") if os.path.isfile(base + ext)}
+            for file in files:
+                try:
+                    data = self.loader.load_from_file(file)
+                except Exception:
+                    names |= set(raw_names(file))
+                    continue
+                if isinstance(data, dict):
+                    names |= {str(n) for n in data}
+        return names
 
     def load_vars(self, path):
         if path is None or not os.path.exists(path):
@@ -1801,6 +1896,8 @@ class Mapper:
             before = self.load_vars(old)
             after = self.load_vars(path)
             record["names"] = sorted(changed_names(before, after))
+            if record["names"]:
+                record["names"] = sorted(set(record["names"]) | self.vars_file_names.get(path, set()))
         except Exception as error:
             # Such as a file vaulted whole without the password. Every name it defines may have changed.
             record["unknown"] = True
@@ -1832,6 +1929,14 @@ class Mapper:
             if grew:
                 joined[host] = sorted(grew)
         record["joinedGroups"] = joined
+        # A host that joins or leaves a group gains or loses that group's variables.
+        moved = set()
+        for host in new_hosts & old_hosts:
+            moved |= set(after["host:" + host]["groups"]) ^ set(before["host:" + host]["groups"])
+        for group in moved - {"all", "ungrouped"}:
+            for snapshot in (before, after):
+                names |= {str(n) for n in snapshot.get("group:" + group, {}).get("vars", {})}
+            names |= self.group_vars_names(group)
         membership = any(before.get(k, {}).get("groups") != after.get(k, {}).get("groups") for k in set(before) | set(after))
         record["membership"] = membership or old_hosts != new_hosts
         record["names"] = sorted(names)
@@ -1852,6 +1957,7 @@ class PlayContext:
         # What the conditions of end_play and end_host tasks so far read, and their lines.
         self.gate = set()
         self.gate_spans = []
+        self.gate_ids = []
 
     def roles_entry_location(self):
         file, line = position(self.play)

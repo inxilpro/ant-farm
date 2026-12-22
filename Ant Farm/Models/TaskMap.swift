@@ -76,6 +76,8 @@ nonisolated struct TaskMap: Decodable, Sendable {
         var patterns: [String]
         var unresolved: [String]
         var includedBy: Int?
+        /// The end_play and end_host tasks before it in its play.
+        var gatedBy: [Int]?
         var notify: [String]
         var factGated: Bool
         var unexpanded: Bool?

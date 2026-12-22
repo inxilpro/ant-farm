@@ -72,4 +72,6 @@ nonisolated struct SavedSelections: Codable, Sendable {
     var tags = Selection()
     var extraArguments = ""
     var forks: Int?
+    /// Tags Find Best Tags chose that `--list-tags` may not print, by playbook.
+    var foundTags: [String: [String]]?
 }

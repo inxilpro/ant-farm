@@ -121,11 +121,10 @@ nonisolated struct ChangeImpact: Sendable {
                     break
                 }
             }
+            // Handlers, through their lines or the templates and files they use.
             for handler in map.handlers {
-                if handler.spans.contains(where: { changedLine($0) != nil }) {
-                    let handlerName = handler.handlerName ?? handler.name
-                    let note = "The “\(handlerName)” handler changed. Handlers run only when a task that notifies them makes a change, so it takes effect the next time one does."
-                    if !impact.notes.contains(note) { impact.notes.append(note) }
+                if handler.spans.contains(where: { changedLine($0) != nil }) || (!sameData && handler.files.contains(path)) {
+                    impact.noteHandler(handler)
                     if !detail.contains("Changes a handler") { detail.append("Changes a handler") }
                 }
             }
@@ -135,7 +134,7 @@ nonisolated struct ChangeImpact: Sendable {
                 for play in playbook.plays {
                     guard !sameData, let header = play.header, header.file == path else { continue }
                     let isVariable: (Int) -> Bool = { line in play.variables.values.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] } }
-                    let all = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 ? Array($0[0]...$0[1]) : [] }) : edited.union(removals)
+                    let all = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 && $0[0] <= $0[1] ? Array($0[0]...$0[1]) : [] }) : edited.union(removals)
                     let varHit = all.contains(where: isVariable)
                     let line = wholeFile ? all.min()
                         : edited.sorted().first { header.covers($0) && !isVariable($0) }
@@ -163,10 +162,21 @@ nonisolated struct ChangeImpact: Sendable {
             }
             // A removed end_play or end_host lets every task after it in its play run.
             for gate in places["gates"] ?? [] where gate.count == 2 {
-                for first in tasks where first.file == path && (first.line ?? 0) > gate[0] {
-                    for task in tasks where task.playbook == first.playbook && task.play == first.play && task.id >= first.id {
+                // The tasks after it in the file, or when it was the last, the ones after the
+                // file's last task before it, such as in the playbook that imports the file.
+                let inFile = tasks.filter { $0.file == path }
+                let after = inFile.filter { ($0.line ?? 0) > gate[0] }
+                let before = inFile.filter { ($0.line ?? 0) <= gate[0] }
+                let starts = !after.isEmpty ? after.map { ($0, true) } : before.map { ($0, false) }
+                for (first, inclusive) in starts {
+                    for task in tasks where task.playbook == first.playbook && task.play == first.play
+                        && (inclusive ? task.id >= first.id : task.id > first.id) {
                         hits[task.id] = hits[task.id] ?? "An end_play or end_host before it was removed at line \(gate[0])"
                     }
+                }
+                if inFile.isEmpty {
+                    outcome = .warning
+                    detail.append("Removes an end_play or end_host, so the tasks after it may now run. Run the play in full")
                 }
             }
             if !hits.isEmpty {
@@ -232,6 +242,11 @@ nonisolated struct ChangeImpact: Sendable {
                         for variable in membershipVariables { changedNames[variable] = changedNames[variable] ?? name }
                         detail.append("Changes which hosts are in which groups")
                     }
+                    let addresses = variables.names.filter { ["ansible_host", "ansible_ssh_host"].contains($0) }
+                    if !addresses.isEmpty {
+                        outcome = .warning
+                        impact.notes.append("A host's address changed in \(name). If it's a new machine, run the whole playbook on it, limited to that host.")
+                    }
                     if let added = variables.addedHosts, !added.isEmpty {
                         outcome = .warning
                         let hosts = list(added, limit: 5)
@@ -291,6 +306,9 @@ nonisolated struct ChangeImpact: Sendable {
             }
         }
         if !affected.isEmpty {
+            for handler in map.handlers where handler.reads.contains(where: { affected[$0] != nil }) {
+                impact.noteHandler(handler)
+            }
             for task in tasks {
                 let names = task.reads.filter { affected[$0] != nil }
                 guard let first = names.first else { continue }
@@ -390,6 +408,12 @@ nonisolated struct ChangeImpact: Sendable {
                     support.append(grouping.id)
                 }
             }
+            // An end_play or end_host before it must run too: tags apply to it, and without it
+            // the task runs on hosts a full run stops.
+            for gate in task.gatedBy ?? [] where impact.required[gate] == nil {
+                impact.required[gate] = ["Ends the play early where a full run does, before “\(task.name)”"]
+                support.append(gate)
+            }
             if let include = task.includedBy, impact.required[include] == nil {
                 impact.required[include] = ["Includes “\(task.name)”"]
                 support.append(include)
@@ -415,6 +439,17 @@ nonisolated struct ChangeImpact: Sendable {
                 .map { ($0 as NSString).lastPathComponent }.sorted()
             return ([], "Galaxy role or collection versions changed. Install them, then check what changed in "
                 + (outside.isEmpty ? "the roles and collections it lists" : list(outside, limit: 6)), .warning)
+        }
+        // A git submodule changes as a whole: every task with its lines, files, or role in it.
+        var isFolder: ObjCBool = false
+        if FileManager.default.fileExists(atPath: path, isDirectory: &isFolder), isFolder.boolValue {
+            let inside: (String) -> Bool = { $0.hasPrefix(path + "/") }
+            let users = map.tasks.filter { task in
+                inside(task.file) || task.spans.contains { inside($0.file) } || task.files.contains(where: inside) || task.roleDir.map { $0 == path || inside($0) } == true
+            }
+            if !users.isEmpty {
+                return (users.map(\.id), "\(name) changed as a whole, so every task that uses what's in it", .tasks)
+            }
         }
         // A role that's a git submodule changes as a whole.
         if let roleDir = map.roles.first(where: { $0 == path }) {
@@ -496,6 +531,11 @@ nonisolated struct ChangeImpact: Sendable {
     private static func matches(_ pattern: String, _ path: String) -> Bool {
         guard let regex = try? Regex(pattern) else { return true }
         return path.wholeMatch(of: regex) != nil
+    }
+
+    private mutating func noteHandler(_ handler: TaskMap.MappedTask) {
+        let note = "The “\(handler.handlerName ?? handler.name)” handler changed. Handlers run only when a task that notifies them makes a change, so it takes effect the next time one does."
+        if !notes.contains(note) { notes.append(note) }
     }
 
     static func list(_ names: [String], limit: Int) -> String {
