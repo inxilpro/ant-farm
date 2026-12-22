@@ -33,6 +33,8 @@ nonisolated struct FileChange: Equatable, Sendable {
     /// Each hunk that only removed lines: its first and last old line, and its position in
     /// the current file.
     var removedHunks: [[Int]] = []
+    /// Every hunk: its old start and line count, then its new start and line count.
+    var hunks: [[Int]] = []
     /// Whether the diff showed lines; when false, the whole file counts as changed.
     var hasLineDetail = false
     /// Where the old version was saved, for files that have one.
@@ -136,6 +138,7 @@ nonisolated enum GitChanges {
             guard let current = hunk, !changes.isEmpty else { return }
             hunk = nil
             let index = changes.count - 1
+            changes[index].hunks.append([current.oldStart, current.oldCount, current.start, current.count])
             if current.count == 0 {
                 // Only removed lines: they were between `start` and the line after it.
                 changes[index].removals.formUnion([max(current.start, 1), current.start + 1])

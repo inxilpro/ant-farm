@@ -11,6 +11,13 @@ nonisolated struct TaskMap: Decodable, Sendable {
     struct Playbook: Decodable, Sendable {
         var path: String
         var plays: [Play]
+        /// Its `import_playbook` lines, with the plays each brings in.
+        var imports: [Import]?
+    }
+
+    struct Import: Decodable, Sendable {
+        var span: Span
+        var plays: [Int]
     }
 
     struct Play: Decodable, Sendable {
@@ -24,6 +31,8 @@ nonisolated struct TaskMap: Decodable, Sendable {
         var variables: [String: [Int]] = [:]
         /// Variables the play's keywords, such as `environment:`, read.
         var reads: [String]?
+        /// Its hosts are a group `group_by` or `add_host` makes at run time.
+        var dynamicHosts: Bool?
     }
 
     /// Lines in one file where a change changes a task. Changes only within `inert`
@@ -88,6 +97,8 @@ nonisolated struct TaskMap: Decodable, Sendable {
         var reason: String?
         var inventory: Bool?
         var addedHosts: [String]?
+        /// Hosts that joined groups, with the groups.
+        var joinedGroups: [String: [String]]?
         /// Hosts or groups were added, removed, or regrouped.
         var membership: Bool?
         /// Role entries whose only changes are to `names`, so a change on their lines counts
@@ -111,6 +122,9 @@ nonisolated struct TaskMap: Decodable, Sendable {
     var wholeRemovals: [String: [Int]]?
     /// Names the removed tasks registered or set, by file, so the tasks that read them run.
     var removedNames: [String: [String]]?
+    /// Where each removal that isn't a whole task belongs, by file and position: `[line, 0]`
+    /// counts unless the line is inert, `[line, 1]` always counts.
+    var removalPlaces: [String: [String: [[Int]]]]?
     var warnings: [String]
 
     func play(_ playbook: String, _ index: Int) -> Play? {

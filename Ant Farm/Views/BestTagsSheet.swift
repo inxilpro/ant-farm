@@ -274,7 +274,7 @@ struct BestTagsResultView: View {
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 let needsChecking = best.impact.files.contains { $0.outcome == .warning }
-                let wholePlay = !best.impact.wholePlays.isEmpty
+                let wholePlay = best.impact.wholePlays.contains { $0.playbook == best.playbook }
                 Text(wholePlay ? "Tags Can't Cover These Changes" : !best.tasks.isEmpty ? "No Tags Can Run These Tasks" : needsChecking ? "Tags Can't Cover These Changes" : "Nothing to Run")
                     .font(.headline)
                 Text(!best.tasks.isEmpty || needsChecking

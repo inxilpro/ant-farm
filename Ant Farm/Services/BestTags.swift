@@ -47,10 +47,11 @@ nonisolated struct BestTags: Sendable {
         let map = try await TaskMapper.map(
             directory: directory,
             playbooks: playbooks,
+            selected: currentPlaybook,
             inventory: inventory,
             inventories: inventories.flatMap { $0 },
             extraArguments: extraArguments,
-            changes: changes.map { (root + "/" + $0.path, $0.oldCopy, $0.removedHunks) },
+            changes: changes.map { (root + "/" + $0.path, $0.oldCopy, $0.removedHunks, $0.hunks) },
             tools: tools,
             scratch: scratch
         )
@@ -119,7 +120,7 @@ nonisolated struct BestTags: Sendable {
 
         // A play that must run in full can't be selected with tags, so the selection stays as
         // it is and the notes say what to run.
-        guard impact.wholePlays.isEmpty else {
+        guard !impact.wholePlays.contains(where: { $0.playbook == playbook }) else {
             return BestTags(playbook: playbook, cover: TagCover(include: [], skip: [], extra: [], untaggable: []),
                             impact: impact, tasks: tasks, extra: [], notes: notes, changedFileCount: changedFileCount)
         }
@@ -165,10 +166,11 @@ nonisolated enum TaskMapper {
     static func map(
         directory: URL,
         playbooks: [String],
+        selected: String?,
         inventory: [String],
         inventories: [String],
         extraArguments: [String],
-        changes: [(path: String, old: URL?, removed: [[Int]])],
+        changes: [(path: String, old: URL?, removed: [[Int]], hunks: [[Int]])],
         tools: AnsibleTools,
         scratch: URL
     ) async throws -> TaskMap {
@@ -182,11 +184,12 @@ nonisolated enum TaskMapper {
         let request: [String: Any] = [
             "directory": directory.path,
             "playbooks": playbooks,
+            "selected": selected as Any,
             "inventory": inventory,
             // Without the flags that prompt, since nothing can answer.
             "extra": withoutPrompts(extraArguments),
             "inventories": inventories.map { directory.appending(path: $0).path },
-            "changedFiles": changes.map { ["path": $0.path, "old": $0.old?.path as Any, "removed": $0.removed] },
+            "changedFiles": changes.map { ["path": $0.path, "old": $0.old?.path as Any, "removed": $0.removed, "hunks": $0.hunks] },
         ]
         try JSONSerialization.data(withJSONObject: request).write(to: requestURL)
 

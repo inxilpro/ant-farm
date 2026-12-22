@@ -245,7 +245,10 @@ struct ChangeImpactTests {
 
     /// Task 3 uses what task 2 registers, so running task 3 needs task 2 too.
     @Test func addsTheTaskThatRegistersWhatARequiredTaskReads() {
-        let impact = analyze([FileChange(path: "site.yml", kind: .modified, lines: [3], hasLineDetail: true)])
+        var map = Self.map
+        // The helper compares the play's old and new vars: to say which changed.
+        map.changedVariables.append(.init(file: "/repo/site.yml", names: ["web_port"], unknown: false))
+        let impact = ChangeImpact.analyze(map, changes: [FileChange(path: "site.yml", kind: .modified, lines: [3], hasLineDetail: true)], root: Self.root)
         #expect(Set(impact.required.keys) == [2, 3])
         #expect(impact.required[2]?.first?.contains("release_dir") == true)
     }
@@ -296,10 +299,28 @@ struct ChangeImpactTests {
             FileChange(path: "site.yml", kind: .modified, lines: [2], hasLineDetail: true),
             FileChange(path: "roles/nginx/templates/nginx/default.j2", kind: .modified),
         ])
-        #expect(impact.wholePlays == ["Web"])
+        #expect(impact.wholePlays == [.init(playbook: "site.yml", play: "Web")])
         let best = BestTags.choose(map: Self.map, impact: impact, currentPlaybook: "site.yml", changedFileCount: 2)
         #expect(best.cover.include.isEmpty)
         #expect(best.tasks.map(\.id) == [1])
+    }
+
+    /// A removal counts where the helper placed it, such as the block a trailing `when:` was
+    /// part of, not at the tasks on either side of it.
+    @Test func countsRemovalsWhereTheHelperPlacedThem() {
+        var map = Self.map
+        map.removalPlaces = ["/repo/roles/nginx/tasks/main.yml": ["13": [[20, 1]]]]
+        var change = FileChange(path: "roles/nginx/tasks/main.yml", kind: .modified, removals: [13, 14], hasLineDetail: true)
+        change.removedHunks = [[14, 14, 13]]
+        #expect(Set(ChangeImpact.analyze(map, changes: [change], root: Self.root).required.keys) == [2, 3])
+    }
+
+    /// A play to run in full in another playbook doesn't stop tags for this one.
+    @Test func choosesTagsWhenTheWholePlayIsInAnotherPlaybook() {
+        var impact = analyze([FileChange(path: "roles/nginx/templates/nginx/default.j2", kind: .modified)])
+        impact.wholePlays = [.init(playbook: "db.yml", play: "Database")]
+        let best = BestTags.choose(map: Self.map, impact: impact, currentPlaybook: "site.yml", changedFileCount: 2)
+        #expect(best.cover.include == ["nginx-sites"])
     }
 
     @Test func leavesOutPlaysWithNoHosts() {

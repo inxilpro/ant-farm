@@ -32,7 +32,14 @@ nonisolated struct ChangeImpact: Sendable {
     var files: [FileReport] = []
     var notes: [String] = []
     /// Plays whose settings changed, which must run in full; tags can't do that.
-    var wholePlays: [String] = []
+    var wholePlays: [WholePlay] = []
+
+    struct WholePlay: Hashable, Comparable, Sendable {
+        var playbook: String
+        var play: String
+
+        static func < (a: WholePlay, b: WholePlay) -> Bool { (a.playbook, a.play) < (b.playbook, b.play) }
+    }
 
     /// Special tags Ansible gives a meaning of its own.
     static let specialTags: Set<String> = ["always", "never", "all", "tagged", "untagged"]
@@ -53,7 +60,7 @@ nonisolated struct ChangeImpact: Sendable {
         }
 
         // Plays a change affects as a whole, with why. Tags can't select a whole play.
-        var wholePlays: [String: String] = [:]
+        var wholePlays: [WholePlay: String] = [:]
 
         // Reasons that say a task reads a vars file whose changed names are known. What such a
         // task sets is traced by name, so the names it didn't change don't pass on.
@@ -70,9 +77,22 @@ nonisolated struct ChangeImpact: Sendable {
                 changedNames[variable] = changedNames[variable] ?? name
             }
             // Lines removed with a whole task or role entry don't change the ones beside them.
+            // Other removals count where the helper placed them in the old file's structure:
+            // `placed` lines count unless inert; `removals` count even when inert.
             let whole = Set(map.wholeRemovals?[path] ?? [])
-            let removals = change.removedHunks.isEmpty ? change.removals
-                : Set(change.removedHunks.filter { $0.count == 3 && !whole.contains($0[2]) }.flatMap { [max($0[2], 1), $0[2] + 1] })
+            let places = map.removalPlaces?[path] ?? [:]
+            var removals = change.removedHunks.isEmpty ? change.removals : []
+            var placed = Set<Int>()
+            for hunk in change.removedHunks where hunk.count == 3 && !whole.contains(hunk[2]) {
+                if let lines = places[String(hunk[2])] {
+                    for place in lines where place.count == 2 {
+                        if place[1] == 1 { removals.insert(place[0]) } else { placed.insert(place[0]) }
+                    }
+                } else {
+                    removals.formUnion([max(hunk[2], 1), hunk[2] + 1])
+                }
+            }
+            let edited = change.lines.union(placed)
             var hits: [Int: String] = [:]
             var detail: [String] = []
             var outcome = FileReport.Outcome.nothing
@@ -85,7 +105,7 @@ nonisolated struct ChangeImpact: Sendable {
             let changedLine: (TaskMap.Span) -> Int? = { span in
                 guard !sameData, span.file == path else { return nil }
                 if wholeFile { return span.ranges.first?.first }
-                return change.lines.sorted().first { loud($0) && span.covers($0) }
+                return edited.sorted().first { loud($0) && span.covers($0) }
                     ?? removals.sorted().first { loud($0) && span.contains($0) }
             }
 
@@ -107,25 +127,36 @@ nonisolated struct ChangeImpact: Sendable {
                     if !detail.contains("Changes a handler") { detail.append("Changes a handler") }
                 }
             }
-            // Play-level lines: hosts:, become:, and the play's vars:.
+            // Play-level lines: hosts:, become:, and the play's vars:. Which variables changed
+            // comes from the helper, which compares the old and new values.
             for playbook in map.playbooks {
                 for play in playbook.plays {
                     guard !sameData, let header = play.header, header.file == path else { continue }
-                    let lines = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 ? Array($0[0]...$0[1]) : [] }) : change.lines.union(removals)
-                    var varHit = false
-                    for (variable, range) in play.variables where range.count == 2 && lines.contains(where: { range[0] <= $0 && $0 <= range[1] }) {
-                        changedNames[variable] = changedNames[variable] ?? name
-                        varHit = true
-                    }
-                    if let line = lines.sorted().first(where: { line in
-                        header.covers(line) && !play.variables.values.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] }
-                    }) {
-                        wholePlays[play.name] = wholePlays[play.name] ?? "its settings changed at line \(line) of \(name)"
+                    let isVariable: (Int) -> Bool = { line in play.variables.values.contains { $0.count == 2 && $0[0] <= line && line <= $0[1] } }
+                    let all = wholeFile ? Set(header.ranges.flatMap { $0.count == 2 ? Array($0[0]...$0[1]) : [] }) : edited.union(removals)
+                    let varHit = all.contains(where: isVariable)
+                    let line = wholeFile ? all.min()
+                        : edited.sorted().first { header.covers($0) && !isVariable($0) }
+                            ?? removals.sorted().first { header.contains($0) && !isVariable($0) }
+                    if let line {
+                        let key = WholePlay(playbook: playbook.path, play: play.name)
+                        wholePlays[key] = wholePlays[key] ?? "its settings changed at line \(line) of \(name)"
                         outcome = .warning
                         detail.append("Changes the “\(play.name)” play's settings")
                     } else if varHit {
                         detail.append("Changes the play's variables")
                     }
+                }
+                // An import_playbook line, other than its vars:, changes every play it brings in.
+                for item in playbook.imports ?? [] {
+                    guard let line = changedLine(item.span) else { continue }
+                    for index in item.plays {
+                        guard let play = playbook.plays.first(where: { $0.index == index }) else { continue }
+                        let key = WholePlay(playbook: playbook.path, play: play.name)
+                        wholePlays[key] = wholePlays[key] ?? "the import_playbook that brings it in changed at line \(line) of \(name)"
+                    }
+                    outcome = .warning
+                    if !detail.contains("Changes an imported playbook") { detail.append("Changes an imported playbook") }
                 }
             }
             if !hits.isEmpty {
@@ -189,6 +220,11 @@ nonisolated struct ChangeImpact: Sendable {
                         let hosts = list(added, limit: 5)
                         detail.append("Adds \(hosts)")
                         impact.notes.append("New hosts (\(hosts)) aren't provisioned yet. Run the whole playbook on them, limited to just those hosts.")
+                    }
+                    for (host, groups) in (variables.joinedGroups ?? [:]).sorted(by: { $0.key < $1.key }) {
+                        outcome = .warning
+                        detail.append("Adds \(host) to \(list(groups, limit: 4))")
+                        impact.notes.append("\(host) joined \(list(groups, limit: 4)), so it hasn't run the plays for \(groups.count == 1 ? "that group" : "those groups"). Run them in full, limited to \(host).")
                     }
                 }
             }
@@ -255,15 +291,17 @@ nonisolated struct ChangeImpact: Sendable {
         for playbook in map.playbooks {
             for play in playbook.plays {
                 guard let read = (play.reads ?? []).first(where: { affected[$0] != nil }) else { continue }
-                wholePlays[play.name] = wholePlays[play.name] ?? "its settings use \(read), changed in \(affected[read]!)"
+                let key = WholePlay(playbook: playbook.path, play: play.name)
+                wholePlays[key] = wholePlays[key] ?? "its settings use \(read), changed in \(affected[read]!)"
                 for index in impact.files.indices where impact.files[index].path == affected[read] {
                     impact.files[index].outcome = .warning
                 }
             }
         }
         impact.wholePlays = wholePlays.keys.sorted()
-        for (play, reason) in wholePlays.sorted(by: { $0.key < $1.key }) {
-            impact.notes.append("Every task in the “\(play)” play is affected, since \(reason). Tags can't select a whole play, so run it in full: clear the tags and limit the run to its hosts.")
+        for play in impact.wholePlays {
+            let other = map.playbooks.count > 1 ? " in \(play.playbook)" : ""
+            impact.notes.append("Every task in the “\(play.play)” play\(other) is affected, since \(wholePlays[play]!). Tags can't select a whole play, so run it in full: clear the tags and limit the run to its hosts.")
         }
 
         for index in impact.files.indices where impact.files[index].outcome == .nothing
@@ -312,6 +350,15 @@ nonisolated struct ChangeImpact: Sendable {
                     support.append(setter.id)
                 }
             }
+            // A play on a group made at run time needs the group_by or add_host tasks that make it.
+            if map.play(task.playbook, task.play)?.dynamicHosts == true {
+                for grouping in tasks where grouping.playbook == task.playbook && grouping.play < task.play
+                    && ["group_by", "add_host"].contains(grouping.action.split(separator: ".").last.map(String.init) ?? "")
+                    && impact.required[grouping.id] == nil {
+                    impact.required[grouping.id] = ["Makes the group “\(task.name)” runs on"]
+                    support.append(grouping.id)
+                }
+            }
             if let include = task.includedBy, impact.required[include] == nil {
                 impact.required[include] = ["Includes “\(task.name)”"]
                 support.append(include)
@@ -327,7 +374,7 @@ nonisolated struct ChangeImpact: Sendable {
             return ([], "Deleted", .nothing)
         }
         let isTaskFile = (map.tasks + map.handlers).contains { $0.spans.contains { $0.file == path } }
-            || map.playbooks.contains { $0.plays.contains { $0.header?.file == path } }
+            || map.playbooks.contains { $0.plays.contains { $0.header?.file == path } || ($0.imports ?? []).contains { $0.span.file == path } }
         if isTaskFile {
             return ([], "Doesn't change what any task does", .nothing)
         }
@@ -368,12 +415,23 @@ nonisolated struct ChangeImpact: Sendable {
             return (unexpanded.map(\.id), "An include may load it, so the includes Ant Farm couldn't work out", .warning)
         }
         if let index = components.firstIndex(of: "roles"), index + 1 < components.count {
+            // An include_role whose name couldn't be worked out may use it.
+            let includes = map.tasks.filter { $0.unexpanded == true && $0.action.hasSuffix("include_role") }
+            if !includes.isEmpty {
+                return (includes.map(\.id), "An include_role Ant Farm couldn't work out may use the \(components[index + 1]) role, so those includes", .warning)
+            }
             return ([], "The \(components[index + 1]) role isn't used by these playbooks", .nothing)
         }
         if file == "ansible.cfg" {
             return ([], "Ansible's settings changed. Check whether that changes what tasks do.", .warning)
         }
         if components.contains(where: { ["library", "module_utils"].contains($0) || $0.hasSuffix("_plugins") }) {
+            // A module in library/ runs as the tasks whose action is its name.
+            let module = ((file as NSString).deletingPathExtension as NSString).lastPathComponent
+            let users = components.contains("library") ? map.tasks.filter { $0.action.split(separator: ".").last.map(String.init) == module } : []
+            if !users.isEmpty {
+                return (users.map(\.id), "The \(module) module changed, so the tasks that run it", .tasks)
+            }
             return ([], "Plugin code. Check which tasks use it.", .warning)
         }
         return ([], "Not used by Ansible", .nothing)
@@ -390,8 +448,9 @@ nonisolated struct ChangeImpact: Sendable {
         return path.firstMatch(of: regex) != nil
     }
 
+    /// A pattern Swift can't read may match, so it counts.
     private static func matches(_ pattern: String, _ path: String) -> Bool {
-        guard let regex = try? Regex(pattern) else { return false }
+        guard let regex = try? Regex(pattern) else { return true }
         return path.wholeMatch(of: regex) != nil
     }
 

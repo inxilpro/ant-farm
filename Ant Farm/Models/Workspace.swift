@@ -163,7 +163,10 @@ final class Workspace {
         do {
             let loaded = try await Discovery.tags(for: playbook, inventory: selectedInventory, in: directory, tools: tools)
             guard playbook.path == selectedPlaybookPath else { return }
-            tags = (loaded + foundTags.filter { !loaded.contains($0) }).sorted(by: InventoryContents.order)
+            // --list-tags doesn't print Ansible's special tags, such as untagged, which Find Best
+            // Tags may have chosen, so a selected one stays.
+            let special = (tagSelection.included + tagSelection.excluded).filter { ChangeImpact.specialTags.contains($0) }
+            tags = Array(Set(loaded + foundTags + special)).sorted(by: InventoryContents.order)
             tagSelection.keep(only: Set(tags))
         } catch {
             guard playbook.path == selectedPlaybookPath else { return }
